@@ -658,7 +658,8 @@ export const CLOUD_SETTING_KEYS = [
   'raffa_service_categories_v1',
   'raffa_auth_email',
   'raffa_auth_pass',
-  'raffa_fiscal_webhook_key'
+  'raffa_fiscal_webhook_key',
+  'raffa_planyway_board_map_v1'
 ];
 
 export async function getSystemSettingsDb() {

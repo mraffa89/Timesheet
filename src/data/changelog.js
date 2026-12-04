@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.4.1',
+    date: '04/12/2026',
+    title: 'Memória Permanente de Vínculos do Planyway (Nuvem)',
+    changes: [
+      'Os vínculos entre Quadros do Planyway e Clientes (incluindo quadros ignorados) agora são salvos automaticamente na nuvem (Supabase) e reutilizados em todas as próximas importações.',
+      'Correspondência automática de nomes melhorada ignorando acentos (ex: "Débora Deodatto" vincula automaticamente a "DEBORA DEODATTO").',
+      'Tag visual "✓ Lembrado" indicando quadros já reconhecidos de importações anteriores.'
+    ]
+  },
+  {
     version: '1.4.0',
     date: '04/12/2026',
     title: 'Importação Planyway PT-BR, Controle de Versão & Logout Visível',

@@ -424,6 +424,16 @@ function App() {
                 setServiceCategories(cloudSettings.raffa_service_categories_v1);
                 localStorage.setItem('raffa_service_categories_v1', JSON.stringify(cloudSettings.raffa_service_categories_v1));
               }
+              if (cloudSettings.raffa_planyway_board_map_v1 && typeof cloudSettings.raffa_planyway_board_map_v1 === 'object') {
+                try {
+                  const localMapRaw = localStorage.getItem('raffa_planyway_board_map_v1');
+                  const localMap = localMapRaw ? JSON.parse(localMapRaw) : {};
+                  const mergedBoardMap = { ...localMap, ...cloudSettings.raffa_planyway_board_map_v1 };
+                  localStorage.setItem('raffa_planyway_board_map_v1', JSON.stringify(mergedBoardMap));
+                } catch (_) {
+                  localStorage.setItem('raffa_planyway_board_map_v1', JSON.stringify(cloudSettings.raffa_planyway_board_map_v1));
+                }
+              }
 
               // 2. Migração automática: envia para o Supabase chaves que já existiam localmente e ainda não estão na nuvem
               const backfill = {};
@@ -431,7 +441,7 @@ function App() {
                 if (cloudSettings[key] === undefined) {
                   const localVal = localStorage.getItem(key);
                   if (localVal !== null && localVal !== '') {
-                    if (key === 'raffa_company_info' || key === 'raffa_service_categories_v1') {
+                    if (key === 'raffa_company_info' || key === 'raffa_service_categories_v1' || key === 'raffa_planyway_board_map_v1') {
                       try {
                         backfill[key] = JSON.parse(localVal);
                       } catch (_) {}

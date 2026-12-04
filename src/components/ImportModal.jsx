@@ -1,5 +1,44 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Upload, X, Check, FileSpreadsheet, ArrowRight, AlertCircle, Sparkles, Search, ChevronDown, Plus } from 'lucide-react';
+import { saveSystemSettingsDb } from '../lib/supabase';
+
+const BOARD_MAP_STORAGE_KEY = 'raffa_planyway_board_map_v1';
+
+const normalizeMatchText = (str) => {
+  if (!str) return '';
+  return String(str)
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+};
+
+const readSavedBoardMap = () => {
+  try {
+    const raw = localStorage.getItem(BOARD_MAP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+};
+
+const persistBoardMap = (nextMappings) => {
+  const existing = readSavedBoardMap();
+  const merged = { ...existing };
+  Object.entries(nextMappings || {}).forEach(([boardName, clientId]) => {
+    const key = normalizeMatchText(boardName);
+    if (key && clientId) {
+      merged[key] = clientId;
+    }
+  });
+  try {
+    localStorage.setItem(BOARD_MAP_STORAGE_KEY, JSON.stringify(merged));
+  } catch (_) {}
+  saveSystemSettingsDb({ [BOARD_MAP_STORAGE_KEY]: merged }).catch(() => {});
+  return merged;
+};
 
 function SearchableBoardClientSelect({ value, onChange, clients, boardName, onQuickCreateClient }) {
   const [isOpen, setIsOpen] = useState(false);
@@ -193,6 +232,7 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
   const [csvRows, setCsvRows] = useState([]);
   const [uniqueBoards, setUniqueBoards] = useState([]);
   const [boardClientMap, setBoardClientMap] = useState({});
+  const [rememberedBoards, setRememberedBoards] = useState(new Set());
   const [step, setStep] = useState(1); // 1: Upload, 2: Board Mapping, 3: Preview & Confirm
   
   // Preview State
@@ -394,32 +434,52 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
         const uniqueBoardsList = Array.from(boards).sort();
         setUniqueBoards(uniqueBoardsList);
 
-        // Pre-map boards to clients if there's a name match
+        // Pre-map boards to clients:
+        // 1. Prioridade máxima: vínculo já salvo de importações anteriores (Nuvem Supabase + localStorage)
+        // 2. Fallback: correspondência inteligente sem acentos pelo nome do cliente
+        const savedMap = readSavedBoardMap();
         const initialMap = {};
+        const rememberedSet = new Set();
+
         uniqueBoardsList.forEach(boardName => {
+          const bNameNorm = normalizeMatchText(boardName);
+          const savedTarget = savedMap[bNameNorm];
+
+          if (savedTarget && (savedTarget === 'ignore' || clients.some(c => c.id === savedTarget))) {
+            initialMap[boardName] = savedTarget;
+            rememberedSet.add(boardName);
+            return;
+          }
+
           let bestMatch = null;
-          const bNameLower = boardName.toLowerCase();
-          
+
           // Custom mapping: "2027 - CAMPANHA DE MATRÍCULAS CPR" maps to "Colégio Pedro & Rafael"
-          if (bNameLower.includes('campanha de matrículas cpr') || bNameLower.includes('campanha de matriculas cpr')) {
-            bestMatch = clients.find(c => c.name.toLowerCase().includes('pedro & rafael') || c.name.toLowerCase().includes('pedro e rafael'));
+          if (bNameNorm.includes('campanha de matriculas cpr')) {
+            bestMatch = clients.find(c => {
+              const cn = normalizeMatchText(c.name);
+              return cn.includes('pedro & rafael') || cn.includes('pedro e rafael');
+            });
           }
           
           if (!bestMatch) {
             bestMatch = clients.find(c => {
-              const cNameLower = c.name.toLowerCase();
-              return cNameLower.includes(bNameLower) || bNameLower.includes(cNameLower);
+              const cn = normalizeMatchText(c.name);
+              return cn && bNameNorm && (cn.includes(bNameNorm) || bNameNorm.includes(cn));
             });
           }
           
           // Secondary fuzzy matching for CPR / Pedro / Rafael
-          if (!bestMatch && (bNameLower.includes('cpr') || bNameLower.includes('pedro') || bNameLower.includes('rafael'))) {
-            bestMatch = clients.find(c => c.name.toLowerCase().includes('pedro & rafael') || c.name.toLowerCase().includes('pedro e rafael'));
+          if (!bestMatch && (bNameNorm.includes('cpr') || bNameNorm.includes('pedro') || bNameNorm.includes('rafael'))) {
+            bestMatch = clients.find(c => {
+              const cn = normalizeMatchText(c.name);
+              return cn.includes('pedro & rafael') || cn.includes('pedro e rafael');
+            });
           }
 
           initialMap[boardName] = bestMatch ? bestMatch.id : 'ignore';
         });
         setBoardClientMap(initialMap);
+        setRememberedBoards(rememberedSet);
         
         setStep(2);
       } catch (err) {
@@ -434,6 +494,9 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
   };
 
   const handleBoardMappingSubmit = () => {
+    // Persiste os vínculos escolhidos (local + Supabase) para lembrar automaticamente nas próximas importações
+    persistBoardMap(boardClientMap);
+
     const normalizeKey = (key) => {
       if (!key) return '';
       return key.toLowerCase()
@@ -675,15 +738,26 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
                 {uniqueBoards.map(boardName => (
                   <div key={boardName} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-3 last:border-0 last:pb-0">
                     <div className="flex flex-col gap-0.5 max-w-[240px]">
-                      <span className="text-xs font-bold text-gray-900 break-words" title={boardName}>
-                        {boardName}
-                      </span>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-bold text-gray-900 break-words" title={boardName}>
+                          {boardName}
+                        </span>
+                        {rememberedBoards.has(boardName) && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            ✓ Lembrado
+                          </span>
+                        )}
+                      </div>
                       <span className="text-[10px] text-gray-400">Quadro do Planyway</span>
                     </div>
                     
                     <SearchableBoardClientSelect
                       value={boardClientMap[boardName] || 'ignore'}
-                      onChange={(val) => setBoardClientMap({...boardClientMap, [boardName]: val})}
+                      onChange={(val) => {
+                        const nextMap = { ...boardClientMap, [boardName]: val };
+                        setBoardClientMap(nextMap);
+                        persistBoardMap({ [boardName]: val });
+                      }}
                       clients={clients}
                       boardName={boardName}
                       onQuickCreateClient={handleQuickCreateClient}
