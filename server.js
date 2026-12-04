@@ -1,12 +1,22 @@
 import http from 'http';
 import nodemailer from 'nodemailer';
+import { createClient } from '@supabase/supabase-js';
 
 const PORT = process.env.SMTP_SERVER_PORT || 3001;
+
+const DEFAULT_SUPABASE_URL = 'https://lvxluxcinohxnzddzhhh.supabase.co';
+const DEFAULT_SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imx2eGx1eGNpbm9oeG56ZGR6aGhoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzU1NjYyMzIsImV4cCI6MjA5MTE0MjIzMn0.RnVdwMEaOmpZcPSGUqZCOC9yTt1QyKAq70QkIeUYaVQ';
+
+function getServerSupabase() {
+  const url = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim();
+  const key = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY).trim();
+  return createClient(url, key);
+}
 
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, apikey');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, apikey, x-api-key');
 }
 
 export function sanitizeWhatsAppNumber(rawPhone) {
@@ -314,6 +324,226 @@ export async function sendEvolutionWhatsAppMessage({ serverUrl, instance, apiKey
   }
 }
 
+// ═══════════════════════════════════════════════════════════════
+// Fiscal / ISS Webhook API (para rotinas automáticas ex: Claude / n8n)
+// ═══════════════════════════════════════════════════════════════
+
+function parseIssRateServer(rawVal) {
+  if (rawVal === undefined || rawVal === null || rawVal === '') return null;
+  const str = String(rawVal).trim().replace('%', '').trim().replace(',', '.');
+  if (!str) return null;
+  const num = Number(str);
+  return Number.isFinite(num) && num >= 0 && num <= 100 ? num : null;
+}
+
+function extractApiKeyFromRequest(req) {
+  const headerKey = req.headers['x-api-key'];
+  if (headerKey && String(headerKey).trim()) return String(headerKey).trim();
+
+  const authHeader = req.headers['authorization'];
+  if (authHeader && String(authHeader).trim()) {
+    const raw = String(authHeader).trim();
+    return raw.toLowerCase().startsWith('bearer ') ? raw.slice(7).trim() : raw;
+  }
+
+  try {
+    const parsedUrl = new URL(req.url || '/', 'http://localhost');
+    const qKey = parsedUrl.searchParams.get('apiKey') || parsedUrl.searchParams.get('api_key');
+    if (qKey && qKey.trim()) return qKey.trim();
+  } catch (_) {}
+
+  return '';
+}
+
+async function authorizeFiscalWebhook(req) {
+  const providedKey = extractApiKeyFromRequest(req);
+  const envKey = (process.env.FISCAL_WEBHOOK_KEY || '').trim();
+
+  let dbKey = '';
+  try {
+    const db = getServerSupabase();
+    const { data, error } = await db
+      .from('system_settings')
+      .select('value')
+      .eq('key', 'raffa_fiscal_webhook_key')
+      .maybeSingle();
+    if (!error && data?.value) {
+      dbKey = String(data.value).trim();
+    }
+  } catch (_) {}
+
+  const validKeys = [envKey, dbKey].filter(Boolean);
+  if (validKeys.length === 0) {
+    return {
+      authorized: false,
+      statusCode: 401,
+      error: 'Chave da API Fiscal não configurada. Acesse Configurações > Integração com o Asaas no Timesheet para gerar e salvar sua Chave de Webhook na nuvem.'
+    };
+  }
+
+  if (!providedKey || !validKeys.includes(providedKey)) {
+    return {
+      authorized: false,
+      statusCode: 401,
+      error: 'Chave de API ausente ou inválida. Envie no header "x-api-key" ou "Authorization: Bearer <chave>".'
+    };
+  }
+
+  return { authorized: true };
+}
+
+export async function getFiscalIssRates(req) {
+  const auth = await authorizeFiscalWebhook(req);
+  if (!auth.authorized) {
+    const err = new Error(auth.error);
+    err.statusCode = auth.statusCode;
+    throw err;
+  }
+
+  const db = getServerSupabase();
+  let providerIssRate = null;
+  let competencia = null;
+  let updatedAt = null;
+
+  const { data: settingsRows, error: settingsErr } = await db
+    .from('system_settings')
+    .select('key, value, updated_at')
+    .in('key', ['raffa_provider_iss_rate', 'raffa_provider_iss_competencia', 'raffa_provider_iss_updated_at']);
+
+  if (settingsErr) {
+    throw new Error(`Tabela system_settings indisponível no Supabase: ${settingsErr.message}`);
+  }
+
+  (settingsRows || []).forEach(row => {
+    if (row.key === 'raffa_provider_iss_rate') {
+      providerIssRate = parseIssRateServer(row.value);
+      if (!updatedAt) updatedAt = row.updated_at;
+    } else if (row.key === 'raffa_provider_iss_competencia') {
+      competencia = row.value || null;
+    } else if (row.key === 'raffa_provider_iss_updated_at') {
+      updatedAt = row.value || row.updated_at || updatedAt;
+    }
+  });
+
+  let tomadorClients = [];
+  const { data: clientsData, error: clientsErr } = await db
+    .from('clients')
+    .select('id, name, cnpj, retain_iss, iss_rate');
+
+  if (!clientsErr && Array.isArray(clientsData)) {
+    tomadorClients = clientsData
+      .filter(c => c.retain_iss === true)
+      .map(c => ({
+        id: c.id,
+        name: c.name,
+        cnpj: c.cnpj || '',
+        issRate: parseIssRateServer(c.iss_rate)
+      }));
+  }
+
+  return {
+    success: true,
+    providerIssRate,
+    competencia,
+    updatedAt,
+    tomadorClients
+  };
+}
+
+export async function updateFiscalIssRates(req, payload = {}) {
+  const auth = await authorizeFiscalWebhook(req);
+  if (!auth.authorized) {
+    const err = new Error(auth.error);
+    err.statusCode = auth.statusCode;
+    throw err;
+  }
+
+  const providerIssRate = parseIssRateServer(
+    payload.providerIssRate ?? payload.prestadorIssRate ?? payload.issPrestador
+  );
+  const tomadorIssRate = parseIssRateServer(
+    payload.tomadorIssRate ?? payload.issTomador
+  );
+  const competencia = payload.competencia
+    ? String(payload.competencia).trim()
+    : new Date().toISOString().slice(0, 7);
+  const clientCnpjFilter = payload.clientCnpj
+    ? String(payload.clientCnpj).replace(/\D/g, '')
+    : '';
+
+  if (providerIssRate === null && tomadorIssRate === null) {
+    const err = new Error('Informe ao menos "providerIssRate" (alíquota do prestador) ou "tomadorIssRate" (alíquota do tomador) com valor numérico entre 0 e 100.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const db = getServerSupabase();
+  const nowIso = new Date().toISOString();
+
+  // 1. Atualiza alíquota do Prestador em system_settings
+  if (providerIssRate !== null) {
+    const rows = [
+      { key: 'raffa_provider_iss_rate', value: String(providerIssRate), updated_at: nowIso },
+      { key: 'raffa_asaas_iss_rate', value: String(providerIssRate), updated_at: nowIso },
+      { key: 'raffa_provider_iss_competencia', value: competencia, updated_at: nowIso },
+      { key: 'raffa_provider_iss_updated_at', value: nowIso, updated_at: nowIso }
+    ];
+    const { error: upsertErr } = await db
+      .from('system_settings')
+      .upsert(rows, { onConflict: 'key' });
+    if (upsertErr) {
+      throw new Error(`Erro ao atualizar system_settings no Supabase: ${upsertErr.message}`);
+    }
+  }
+
+  // 2. Atualiza alíquota do Tomador nos clientes com retenção de ISS
+  const updatedClients = [];
+  if (tomadorIssRate !== null) {
+    const { data: allClients, error: fetchErr } = await db
+      .from('clients')
+      .select('id, name, cnpj, retain_iss, iss_rate');
+
+    if (fetchErr) {
+      throw new Error(`Erro ao consultar clientes no Supabase (verifique se rodou a migração SQL de retain_iss/iss_rate): ${fetchErr.message}`);
+    }
+
+    const targets = (allClients || []).filter(c => {
+      if (clientCnpjFilter) {
+        return String(c.cnpj || '').replace(/\D/g, '') === clientCnpjFilter;
+      }
+      if (c.retain_iss === true) return true;
+      const lower = String(c.name || '').toLowerCase();
+      return lower.includes('pedro') && (lower.includes('rafael') || lower.includes('&'));
+    });
+
+    for (const target of targets) {
+      const { error: updErr } = await db
+        .from('clients')
+        .update({ retain_iss: true, iss_rate: tomadorIssRate })
+        .eq('id', target.id);
+      if (updErr) {
+        throw new Error(`Erro ao atualizar cliente "${target.name}" no Supabase: ${updErr.message}`);
+      }
+      updatedClients.push({
+        id: target.id,
+        name: target.name,
+        cnpj: target.cnpj || '',
+        issRate: tomadorIssRate
+      });
+    }
+  }
+
+  return {
+    success: true,
+    message: 'Alíquotas de ISS atualizadas com sucesso no Timesheet!',
+    competencia,
+    updatedAt: nowIso,
+    providerIssRate,
+    tomadorIssRate,
+    updatedClients
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   setCors(res);
 
@@ -331,11 +561,24 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && cleanUrl === '/api/fiscal/iss-rates') {
+    try {
+      const result = await getFiscalIssRates(req);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao consultar alíquotas de ISS.' }));
+    }
+    return;
+  }
+
   const allowedPostEndpoints = [
     '/api/test-smtp',
     '/api/send-email',
     '/api/evolution/test-connection',
-    '/api/evolution/send-message'
+    '/api/evolution/send-message',
+    '/api/fiscal/iss-rates'
   ];
 
   if (req.method === 'POST' && allowedPostEndpoints.includes(cleanUrl)) {
@@ -385,9 +628,16 @@ const server = http.createServer(async (req, res) => {
           res.end(JSON.stringify(result));
           return;
         }
+
+        if (cleanUrl === '/api/fiscal/iss-rates') {
+          const result = await updateFiscalIssRates(req, payload);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+          return;
+        }
       } catch (err) {
         console.error(`Erro ao processar ${cleanUrl}:`, err.message);
-        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ 
           success: false, 
           error: err.message || 'Erro interno no servidor ao processar requisição.' 

@@ -30,7 +30,9 @@ import {
   Smartphone,
   Eye,
   EyeOff,
-  Send
+  Send,
+  Copy,
+  Check
 } from 'lucide-react';
 import Dashboard from './components/Dashboard';
 import ClientManager from './components/ClientManager';
@@ -74,7 +76,10 @@ import {
   getFreelancerTasksDb,
   addFreelancerTaskDb,
   updateFreelancerTaskDb,
-  deleteFreelancerTaskDb
+  deleteFreelancerTaskDb,
+  CLOUD_SETTING_KEYS,
+  getSystemSettingsDb,
+  saveSystemSettingsDb
 } from './lib/supabase';
 import { testAsaasConnection, fetchAsaasAccountFiscalInfo, parseIssRate, formatIssRatePtBr } from './utils/asaasIntegration';
 
@@ -173,6 +178,14 @@ function App() {
     const saved = localStorage.getItem('raffa_provider_iss_rate') || localStorage.getItem('raffa_asaas_iss_rate') || '2';
     return formatIssRatePtBr(saved) || '2';
   });
+  const [issLastCompetencia, setIssLastCompetencia] = useState(() => localStorage.getItem('raffa_provider_iss_competencia') || '');
+  const [issLastUpdatedAt, setIssLastUpdatedAt] = useState(() => localStorage.getItem('raffa_provider_iss_updated_at') || '');
+
+  // Chave da API / Webhook Fiscal (para rotina mensal do Claude) & Status da Nuvem
+  const [fiscalWebhookKey, setFiscalWebhookKey] = useState(() => localStorage.getItem('raffa_fiscal_webhook_key') || '');
+  const [showFiscalWebhookKey, setShowFiscalWebhookKey] = useState(false);
+  const [copiedWebhookField, setCopiedWebhookField] = useState('');
+  const [cloudSettingsStatus, setCloudSettingsStatus] = useState('idle'); // 'idle' | 'synced' | 'missing_table'
 
   // Global Default Hourly Rate (Default: R$ 200)
   const [defaultHourlyRate, setDefaultHourlyRate] = useState(() => localStorage.getItem('raffa_default_hourly_rate') || '200');
@@ -336,6 +349,106 @@ function App() {
             }, 1200);
           }
 
+          // Sincroniza configurações do sistema na nuvem (Supabase system_settings)
+          try {
+            const { tableExists, settings: cloudSettings } = await getSystemSettingsDb();
+            if (tableExists) {
+              setCloudSettingsStatus('synced');
+
+              // 1. Hidrata estado + localStorage com valores vindos da nuvem
+              const applyString = (key, setter) => {
+                if (cloudSettings[key] !== undefined && cloudSettings[key] !== null) {
+                  const val = String(cloudSettings[key]);
+                  localStorage.setItem(key, val);
+                  if (setter) setter(val);
+                }
+              };
+
+              applyString('raffa_asaas_token', setAsaasToken);
+              applyString('raffa_asaas_env', setAsaasEnv);
+              if (cloudSettings.raffa_asaas_auto_nfe !== undefined) {
+                const boolVal = String(cloudSettings.raffa_asaas_auto_nfe) !== 'false';
+                localStorage.setItem('raffa_asaas_auto_nfe', boolVal.toString());
+                setAsaasAutoNfe(boolVal);
+              }
+              if (cloudSettings.raffa_asaas_national_portal !== undefined) {
+                const boolVal = String(cloudSettings.raffa_asaas_national_portal) !== 'false';
+                localStorage.setItem('raffa_asaas_national_portal', boolVal.toString());
+                setAsaasNationalPortal(boolVal);
+              }
+              applyString('raffa_asaas_service_code_manual', setAsaasServiceCode);
+              applyString('raffa_asaas_service_name_manual', setAsaasServiceName);
+
+              const cloudIss = cloudSettings.raffa_provider_iss_rate ?? cloudSettings.raffa_asaas_iss_rate;
+              if (cloudIss !== undefined && cloudIss !== null && String(cloudIss).trim() !== '') {
+                const parsedCloudIss = parseIssRate(cloudIss);
+                if (parsedCloudIss !== null) {
+                  localStorage.setItem('raffa_provider_iss_rate', parsedCloudIss.toString());
+                  localStorage.setItem('raffa_asaas_iss_rate', parsedCloudIss.toString());
+                  setProviderIssRate(formatIssRatePtBr(parsedCloudIss));
+                }
+              }
+              applyString('raffa_provider_iss_competencia', setIssLastCompetencia);
+              applyString('raffa_provider_iss_updated_at', setIssLastUpdatedAt);
+              applyString('raffa_fiscal_webhook_key', setFiscalWebhookKey);
+              applyString('raffa_default_hourly_rate', setDefaultHourlyRate);
+
+              applyString('raffa_smtp_host', setSmtpHost);
+              applyString('raffa_smtp_port', setSmtpPort);
+              applyString('raffa_smtp_user', setSmtpUser);
+              applyString('raffa_smtp_pass', setSmtpPass);
+              applyString('raffa_smtp_sender', setSmtpSender);
+
+              applyString('raffa_evolution_api_url', setEvolutionApiUrl);
+              applyString('raffa_evolution_instance', setEvolutionInstance);
+              applyString('raffa_evolution_api_key', setEvolutionApiKey);
+              applyString('raffa_evolution_notification_tpl', setEvolutionNotificationTemplate);
+
+              applyString('raffa_email_subject_tpl', setEmailSubjectTemplate);
+              applyString('raffa_email_body_tpl', setEmailBodyTemplate);
+              applyString('raffa_freelancer_email_subject_tpl', setFreelancerEmailSubjectTemplate);
+              applyString('raffa_freelancer_email_body_tpl', setFreelancerEmailBodyTemplate);
+
+              applyString('raffa_auth_email', setAuthEmailForm);
+              applyString('raffa_auth_pass', setAuthPassForm);
+
+              if (cloudSettings.raffa_company_info && typeof cloudSettings.raffa_company_info === 'object') {
+                const mergedCompany = { ...defaultCompanyProfile, ...cloudSettings.raffa_company_info };
+                setCompanyInfo(mergedCompany);
+                setCompanyForm(mergedCompany);
+                localStorage.setItem('raffa_company_info', JSON.stringify(mergedCompany));
+              }
+              if (Array.isArray(cloudSettings.raffa_service_categories_v1) && cloudSettings.raffa_service_categories_v1.length > 0) {
+                setServiceCategories(cloudSettings.raffa_service_categories_v1);
+                localStorage.setItem('raffa_service_categories_v1', JSON.stringify(cloudSettings.raffa_service_categories_v1));
+              }
+
+              // 2. Migração automática: envia para o Supabase chaves que já existiam localmente e ainda não estão na nuvem
+              const backfill = {};
+              CLOUD_SETTING_KEYS.forEach(key => {
+                if (cloudSettings[key] === undefined) {
+                  const localVal = localStorage.getItem(key);
+                  if (localVal !== null && localVal !== '') {
+                    if (key === 'raffa_company_info' || key === 'raffa_service_categories_v1') {
+                      try {
+                        backfill[key] = JSON.parse(localVal);
+                      } catch (_) {}
+                    } else {
+                      backfill[key] = localVal;
+                    }
+                  }
+                }
+              });
+              if (Object.keys(backfill).length > 0) {
+                saveSystemSettingsDb(backfill).catch(() => {});
+              }
+            } else {
+              setCloudSettingsStatus('missing_table');
+            }
+          } catch (eSettings) {
+            console.warn('Aviso ao sincronizar configurações com o Supabase:', eSettings);
+          }
+
           setIsOnline(true);
         } catch (err) {
           console.error("Supabase load error, falling back to LocalStorage:", err);
@@ -383,6 +496,36 @@ function App() {
     setFreelancerTasks(localTasks ? JSON.parse(localTasks) : []);
   };
 
+  const syncSettingsToCloud = async (partialSettings) => {
+    if (!checkSupabaseConfigured()) return;
+    const res = await saveSystemSettingsDb(partialSettings);
+    if (res?.success) {
+      setCloudSettingsStatus('synced');
+    } else if (res?.tableMissing) {
+      setCloudSettingsStatus('missing_table');
+    }
+  };
+
+  const generateRandomWebhookKey = () => {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    return 'ts_iss_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  };
+
+  const handleGenerateFiscalWebhookKey = async () => {
+    const newKey = generateRandomWebhookKey();
+    setFiscalWebhookKey(newKey);
+    localStorage.setItem('raffa_fiscal_webhook_key', newKey);
+    await syncSettingsToCloud({ raffa_fiscal_webhook_key: newKey });
+  };
+
+  const handleCopyWebhookField = (fieldName, value) => {
+    if (!value) return;
+    navigator.clipboard.writeText(value);
+    setCopiedWebhookField(fieldName);
+    setTimeout(() => setCopiedWebhookField(''), 2000);
+  };
+
   const handleProviderIssRateChange = (rawVal) => {
     const cleaned = String(rawVal || '').replace(/[^0-9.,]/g, '');
     setProviderIssRate(cleaned);
@@ -396,10 +539,15 @@ function App() {
   const handleSaveCompanyInfo = (e) => {
     e.preventDefault();
     const parsedIss = parseIssRate(providerIssRate);
+    const cloudPayload = {
+      raffa_default_hourly_rate: String(defaultHourlyRate || '200')
+    };
     if (parsedIss !== null) {
       localStorage.setItem('raffa_provider_iss_rate', parsedIss.toString());
       localStorage.setItem('raffa_asaas_iss_rate', parsedIss.toString());
       setProviderIssRate(formatIssRatePtBr(parsedIss));
+      cloudPayload.raffa_provider_iss_rate = parsedIss.toString();
+      cloudPayload.raffa_asaas_iss_rate = parsedIss.toString();
     }
     const updatedCompany = {
       ...companyForm,
@@ -407,6 +555,8 @@ function App() {
     };
     setCompanyInfo(updatedCompany);
     localStorage.setItem('raffa_company_info', JSON.stringify(updatedCompany));
+    cloudPayload.raffa_company_info = updatedCompany;
+    syncSettingsToCloud(cloudPayload);
     setSavedSuccessMessage(true);
     setTimeout(() => setSavedSuccessMessage(false), 3000);
   };
@@ -446,11 +596,26 @@ function App() {
     localStorage.setItem('raffa_asaas_service_name_manual', asaasServiceName.trim());
 
     const parsedIss = parseIssRate(providerIssRate);
+    const cloudAsaasPayload = {
+      raffa_asaas_token: asaasToken.trim(),
+      raffa_asaas_env: asaasEnv,
+      raffa_asaas_auto_nfe: asaasAutoNfe.toString(),
+      raffa_asaas_national_portal: asaasNationalPortal.toString(),
+      raffa_asaas_service_code_manual: asaasServiceCode.trim(),
+      raffa_asaas_service_name_manual: asaasServiceName.trim()
+    };
+    if (fiscalWebhookKey.trim()) {
+      localStorage.setItem('raffa_fiscal_webhook_key', fiscalWebhookKey.trim());
+      cloudAsaasPayload.raffa_fiscal_webhook_key = fiscalWebhookKey.trim();
+    }
     if (parsedIss !== null) {
       localStorage.setItem('raffa_provider_iss_rate', parsedIss.toString());
       localStorage.setItem('raffa_asaas_iss_rate', parsedIss.toString());
       setProviderIssRate(formatIssRatePtBr(parsedIss));
+      cloudAsaasPayload.raffa_provider_iss_rate = parsedIss.toString();
+      cloudAsaasPayload.raffa_asaas_iss_rate = parsedIss.toString();
     }
+    await syncSettingsToCloud(cloudAsaasPayload);
     
     setAsaasTestStatus({ type: 'info', text: 'Testando conexão e sincronizando parâmetros fiscais (Portal Nacional) com a API do Asaas...' });
     try {
@@ -496,6 +661,14 @@ function App() {
     localStorage.setItem('raffa_smtp_pass', smtpPass.trim());
     localStorage.setItem('raffa_smtp_sender', smtpSender.trim());
 
+    syncSettingsToCloud({
+      raffa_smtp_host: smtpHost.trim(),
+      raffa_smtp_port: smtpPort.trim(),
+      raffa_smtp_user: smtpUser.trim(),
+      raffa_smtp_pass: smtpPass.trim(),
+      raffa_smtp_sender: smtpSender.trim()
+    });
+
     setSmtpTestStatus({ type: 'info', text: 'Conectando ao servidor SMTP e autenticando credenciais em tempo real...' });
 
     try {
@@ -533,6 +706,13 @@ function App() {
     localStorage.setItem('raffa_evolution_api_key', evolutionApiKey.trim());
     localStorage.setItem('raffa_evolution_notification_tpl', evolutionNotificationTemplate);
 
+    syncSettingsToCloud({
+      raffa_evolution_api_url: evolutionApiUrl.trim(),
+      raffa_evolution_instance: evolutionInstance.trim(),
+      raffa_evolution_api_key: evolutionApiKey.trim(),
+      raffa_evolution_notification_tpl: evolutionNotificationTemplate
+    });
+
     setEvolutionTestStatus({ type: 'info', text: 'Consultando status da instância na Evolution API em tempo real...' });
 
     try {
@@ -562,6 +742,10 @@ function App() {
     e.preventDefault();
     localStorage.setItem('raffa_auth_email', authEmailForm.trim());
     localStorage.setItem('raffa_auth_pass', authPassForm.trim());
+    syncSettingsToCloud({
+      raffa_auth_email: authEmailForm.trim(),
+      raffa_auth_pass: authPassForm.trim()
+    });
     setAuthSuccessMessage(true);
     setTimeout(() => setAuthSuccessMessage(false), 3000);
   };
@@ -1956,6 +2140,104 @@ function App() {
                           <p className="text-[10px] text-gray-500 leading-relaxed">
                             No Portal Nacional, o sistema envia <code className="font-mono bg-white px-1 rounded">municipalServiceId: null</code> e puxa automaticamente o código de serviço configurado na sua conta do Asaas (ou utiliza o código informado acima, se preenchido).
                           </p>
+                        </div>
+
+                        {/* API / Webhook para atualização automática de ISS (Claude / n8n) */}
+                        <div className="border-t border-yellow-200/70 pt-2.5 flex flex-col gap-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
+                              <Key size={13} className="text-yellow-700" />
+                              <span>API / Webhook de Alíquotas ISS (Claude / Automação)</span>
+                            </span>
+                            {cloudSettingsStatus === 'synced' ? (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                ✓ Configurações na Nuvem (Supabase)
+                              </span>
+                            ) : cloudSettingsStatus === 'missing_table' ? (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300" title="Execute supabase_settings_schema.sql no Supabase SQL Editor para ativar a nuvem e o Webhook">
+                                ⚠ Execute supabase_settings_schema.sql
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div className="flex flex-col gap-1">
+                            <label className="text-[11px] font-semibold text-gray-700">Endpoint HTTP (GET / POST):</label>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                readOnly
+                                value={`${window.location.origin}/api/fiscal/iss-rates`}
+                                className="flex-grow border border-gray-200 rounded-md px-2.5 py-1.5 text-[11px] font-mono bg-white text-gray-700 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleCopyWebhookField('url', `${window.location.origin}/api/fiscal/iss-rates`)}
+                                className="px-2.5 py-1.5 bg-white hover:bg-gray-100 border border-gray-200 rounded-md text-[11px] font-bold text-gray-700 flex items-center gap-1 cursor-pointer shrink-0"
+                                title="Copiar URL do Endpoint"
+                              >
+                                {copiedWebhookField === 'url' ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                                <span>{copiedWebhookField === 'url' ? 'Copiado' : 'Copiar'}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-col gap-1">
+                            <label htmlFor="fiscal-webhook-key" className="text-[11px] font-semibold text-gray-700">
+                              Chave de API do Webhook (header <code className="font-mono bg-white px-1 rounded">x-api-key</code>):
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                              <div className="relative flex-grow">
+                                <input
+                                  id="fiscal-webhook-key"
+                                  type={showFiscalWebhookKey ? 'text' : 'password'}
+                                  placeholder="Clique em Gerar Chave para habilitar o Webhook"
+                                  value={fiscalWebhookKey}
+                                  onChange={(e) => {
+                                    setFiscalWebhookKey(e.target.value);
+                                    localStorage.setItem('raffa_fiscal_webhook_key', e.target.value.trim());
+                                  }}
+                                  onBlur={() => {
+                                    if (fiscalWebhookKey.trim()) {
+                                      syncSettingsToCloud({ raffa_fiscal_webhook_key: fiscalWebhookKey.trim() });
+                                    }
+                                  }}
+                                  className="w-full border border-gray-200 rounded-md px-2.5 py-1.5 pr-8 text-[11px] font-mono bg-white text-gray-800 focus:outline-none focus:border-yellow-500"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowFiscalWebhookKey(!showFiscalWebhookKey)}
+                                  className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                                  title={showFiscalWebhookKey ? 'Ocultar chave' : 'Mostrar chave'}
+                                >
+                                  {showFiscalWebhookKey ? <EyeOff size={13} /> : <Eye size={13} />}
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyWebhookField('key', fiscalWebhookKey)}
+                                disabled={!fiscalWebhookKey}
+                                className="px-2.5 py-1.5 bg-white hover:bg-gray-100 border border-gray-200 rounded-md text-[11px] font-bold text-gray-700 flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-45"
+                                title="Copiar Chave de API"
+                              >
+                                {copiedWebhookField === 'key' ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                                <span>{copiedWebhookField === 'key' ? 'Copiado' : 'Copiar'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleGenerateFiscalWebhookKey}
+                                className="px-2.5 py-1.5 bg-gray-900 hover:bg-black text-white rounded-md text-[11px] font-bold cursor-pointer shrink-0"
+                                title="Gerar nova chave secreta e salvar na nuvem"
+                              >
+                                Gerar Chave
+                              </button>
+                            </div>
+                          </div>
+
+                          {(issLastCompetencia || issLastUpdatedAt) && (
+                            <p className="text-[10px] text-emerald-800 bg-emerald-50/80 border border-emerald-200 rounded px-2 py-1">
+                              ✓ Última atualização automática de ISS: {issLastCompetencia ? `Competência ${issLastCompetencia}` : ''}{issLastUpdatedAt ? ` (${new Date(issLastUpdatedAt).toLocaleString('pt-BR')})` : ''}
+                            </p>
+                          )}
                         </div>
                       </div>
                     )}

@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { verifySmtp, sendMail } from './server.js'
+import { verifySmtp, sendMail, getFiscalIssRates, updateFiscalIssRates } from './server.js'
 
 function smtpVitePlugin() {
   return {
@@ -9,7 +9,20 @@ function smtpVitePlugin() {
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         const cleanUrl = (req.url || '').split('?')[0];
-        if (req.method === 'POST' && (cleanUrl === '/api/test-smtp' || cleanUrl === '/api/send-email')) {
+        if (req.method === 'GET' && cleanUrl === '/api/fiscal/iss-rates') {
+          try {
+            const result = await getFiscalIssRates(req);
+            res.setHeader('Content-Type', 'application/json');
+            res.statusCode = 200;
+            res.end(JSON.stringify(result));
+          } catch (err) {
+            res.setHeader('Content-Type', 'application/json');
+            res.statusCode = err.statusCode || 500;
+            res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao consultar alíquotas de ISS' }));
+          }
+          return;
+        }
+        if (req.method === 'POST' && (cleanUrl === '/api/test-smtp' || cleanUrl === '/api/send-email' || cleanUrl === '/api/fiscal/iss-rates')) {
           let rawBody = '';
           req.on('data', chunk => { rawBody += chunk; });
           req.on('end', async () => {
@@ -34,9 +47,16 @@ function smtpVitePlugin() {
                 }));
                 return;
               }
+
+              if (cleanUrl === '/api/fiscal/iss-rates') {
+                const result = await updateFiscalIssRates(req, payload);
+                res.statusCode = 200;
+                res.end(JSON.stringify(result));
+                return;
+              }
             } catch (err) {
-              res.statusCode = 500;
-              res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao processar SMTP' }));
+              res.statusCode = err.statusCode || 500;
+              res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao processar requisição' }));
             }
           });
           return;

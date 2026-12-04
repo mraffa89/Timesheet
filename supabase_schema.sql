@@ -41,9 +41,17 @@ CREATE TABLE IF NOT EXISTS public.entries (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
 );
 
+-- 3. Criar tabela de configurações do sistema na nuvem (chaves Asaas, SMTP, Evolution, ISS, templates, etc.)
+CREATE TABLE IF NOT EXISTS public.system_settings (
+    key TEXT PRIMARY KEY,
+    value JSONB NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
+);
+
 -- Habilitar acesso livre/anônimo para leitura e gravação simplificada (ou desativar RLS nas tabelas)
 ALTER TABLE public.clients DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.entries DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.system_settings DISABLE ROW LEVEL SECURITY;
 
 -- Opcional: Se quiser manter o RLS ativado, execute as políticas de acesso abaixo para público/anon:
 /*

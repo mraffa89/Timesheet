@@ -625,3 +625,104 @@ function mapFreelancerTaskFromDb(db) {
   };
 }
 
+// ═══════════════════════════════════════════════════════════════
+// Configurações do Sistema na Nuvem (public.system_settings)
+// ═══════════════════════════════════════════════════════════════
+
+export const CLOUD_SETTING_KEYS = [
+  'raffa_asaas_token',
+  'raffa_asaas_env',
+  'raffa_asaas_auto_nfe',
+  'raffa_asaas_national_portal',
+  'raffa_asaas_service_code_manual',
+  'raffa_asaas_service_name_manual',
+  'raffa_provider_iss_rate',
+  'raffa_asaas_iss_rate',
+  'raffa_provider_iss_competencia',
+  'raffa_provider_iss_updated_at',
+  'raffa_default_hourly_rate',
+  'raffa_smtp_host',
+  'raffa_smtp_port',
+  'raffa_smtp_user',
+  'raffa_smtp_pass',
+  'raffa_smtp_sender',
+  'raffa_evolution_api_url',
+  'raffa_evolution_instance',
+  'raffa_evolution_api_key',
+  'raffa_evolution_notification_tpl',
+  'raffa_email_subject_tpl',
+  'raffa_email_body_tpl',
+  'raffa_freelancer_email_subject_tpl',
+  'raffa_freelancer_email_body_tpl',
+  'raffa_company_info',
+  'raffa_service_categories_v1',
+  'raffa_auth_email',
+  'raffa_auth_pass',
+  'raffa_fiscal_webhook_key'
+];
+
+export async function getSystemSettingsDb() {
+  const db = getSupabaseInstance();
+  if (!db) return { tableExists: false, settings: {} };
+  try {
+    const { data, error } = await db
+      .from('system_settings')
+      .select('key, value, updated_at');
+    if (error) {
+      if (
+        error.code === '42P01' ||
+        error.code === 'PGRST205' ||
+        (error.message && (error.message.includes('system_settings') || error.message.includes('schema cache')))
+      ) {
+        return { tableExists: false, settings: {} };
+      }
+      throw error;
+    }
+    const settings = {};
+    (data || []).forEach(row => {
+      settings[row.key] = row.value;
+    });
+    return { tableExists: true, settings };
+  } catch (err) {
+    console.warn('Aviso ao ler system_settings no Supabase:', err.message || err);
+    return { tableExists: false, settings: {} };
+  }
+}
+
+export async function saveSystemSettingsDb(partialSettings = {}) {
+  const db = getSupabaseInstance();
+  if (!db) return { success: false, reason: 'not_configured' };
+
+  const now = new Date().toISOString();
+  const rows = Object.entries(partialSettings)
+    .filter(([, val]) => val !== undefined)
+    .map(([key, value]) => ({
+      key,
+      value,
+      updated_at: now
+    }));
+
+  if (rows.length === 0) return { success: true };
+
+  try {
+    const { error } = await db
+      .from('system_settings')
+      .upsert(rows, { onConflict: 'key' });
+    if (error) {
+      if (
+        error.code === '42P01' ||
+        error.code === 'PGRST205' ||
+        (error.message && (error.message.includes('system_settings') || error.message.includes('schema cache')))
+      ) {
+        return { success: false, tableMissing: true };
+      }
+      throw error;
+    }
+    return { success: true };
+  } catch (err) {
+    console.warn('Aviso ao salvar system_settings no Supabase:', err.message || err);
+    return { success: false, error: err.message || String(err) };
+  }
+}
+
+
