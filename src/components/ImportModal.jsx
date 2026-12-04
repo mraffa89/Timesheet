@@ -303,18 +303,46 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
     return result;
   };
 
+  const normalizeHeaderKey = (key) => {
+    if (!key) return '';
+    return String(key)
+      .replace(/^\uFEFF/, '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim();
+  };
+
+  const isBoardHeader = (key) => {
+    const n = normalizeHeaderKey(key);
+    return n === 'board' || n === 'quadro';
+  };
+
+  const isCardHeader = (key) => {
+    const n = normalizeHeaderKey(key);
+    return n === 'card' || n === 'cartao';
+  };
+
+  const isHoursHeader = (key) => {
+    const n = normalizeHeaderKey(key);
+    return n.includes('trackedtime') || n.includes('duration') || n === 'hours' || n === 'horas' || n.includes('consumo') || n.includes('tempo');
+  };
+
   const parseCSV = (text) => {
-    const lines = text.split(/\r?\n/).filter(line => line.trim() !== '');
+    const cleanText = String(text || '').replace(/^\uFEFF/, '');
+    const lines = cleanText.split(/\r?\n/).filter(line => line.trim() !== '');
     if (lines.length === 0) return { parsedHeaders: [], rows: [] };
     
-    // Detect separator (Brazilian CSV commonly uses semicolon ';', US uses comma ',')
-    // We also check for tab '\t' just in case
+    // Detect separator by highest frequency on the header line (handles \t, ';', ',')
     const firstLine = lines[0];
+    const tabCount = (firstLine.match(/\t/g) || []).length;
+    const semiCount = (firstLine.match(/;/g) || []).length;
+    const commaCount = (firstLine.match(/,/g) || []).length;
     let separator = ',';
-    if (firstLine.includes(';')) separator = ';';
-    else if (firstLine.includes('\t')) separator = '\t';
+    if (tabCount >= semiCount && tabCount >= commaCount && tabCount > 0) separator = '\t';
+    else if (semiCount >= commaCount && semiCount > 0) separator = ';';
     
-    const parsedHeaders = splitCSVLine(firstLine, separator).map(h => h.trim().replace(/^"|"$/g, ''));
+    const parsedHeaders = splitCSVLine(firstLine, separator).map(h => h.trim().replace(/^"|"$/g, '').replace(/^\uFEFF/, ''));
     
     const rows = lines.slice(1).map(line => {
       const values = splitCSVLine(line, separator);
@@ -334,13 +362,12 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
       const text = e.target.result;
       const { parsedHeaders, rows } = parseCSV(text);
       
-      // Validate headers: must contain Board, Card, Note, TrackedTimeHours
-      // (sometimes Planyway exports with slightly different casing, so we search flexibly)
-      const hasBoard = parsedHeaders.some(h => h.toLowerCase() === 'board');
-      const hasTrackedTime = parsedHeaders.some(h => h.toLowerCase().includes('trackedtime') || h.toLowerCase().includes('duration') || h.toLowerCase() === 'hours');
+      // Validate headers: supports English ('Board', 'TrackedTimeHours') and Portuguese ('Quadro', 'Cartão') Planyway exports
+      const hasBoard = parsedHeaders.some(isBoardHeader);
+      const hasTrackedTime = parsedHeaders.some(isHoursHeader);
       
       if (!hasBoard || !hasTrackedTime) {
-        alert("O arquivo CSV do Planyway deve conter pelo menos as colunas 'Board' e 'TrackedTimeHours' ou 'Duration'.");
+        alert("O arquivo CSV do Planyway deve conter pelo menos as colunas 'Board' (ou 'Quadro') e 'TrackedTimeHours' (ou 'Duration').");
         return;
       }
 
@@ -351,8 +378,7 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
       // Extract unique boards in the CSV
       const boards = new Set();
       rows.forEach(r => {
-        // Find board key (case insensitive)
-        const boardKey = Object.keys(r).find(k => k.toLowerCase() === 'board');
+        const boardKey = Object.keys(r).find(isBoardHeader);
         if (boardKey && r[boardKey]) {
           boards.add(r[boardKey]);
         }
@@ -405,12 +431,12 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
     const groupMap = new Map();
     
     csvRows.forEach((row, index) => {
-      // Find columns keys flexibly
-      const boardKey = Object.keys(row).find(k => normalizeKey(k) === 'board');
-      const cardKey = Object.keys(row).find(k => normalizeKey(k) === 'card');
-      const noteKey = Object.keys(row).find(k => normalizeKey(k) === 'note' || normalizeKey(k).includes('descri'));
-      const startDateKey = Object.keys(row).find(k => normalizeKey(k).includes('startdate') || normalizeKey(k) === 'date' || normalizeKey(k) === 'data');
-      const hoursKey = Object.keys(row).find(k => normalizeKey(k).includes('trackedtime') || normalizeKey(k).includes('duration') || normalizeKey(k) === 'hours' || normalizeKey(k).includes('consumo'));
+      // Find columns keys flexibly (English & Portuguese Planyway headers)
+      const boardKey = Object.keys(row).find(isBoardHeader);
+      const cardKey = Object.keys(row).find(isCardHeader);
+      const noteKey = Object.keys(row).find(k => normalizeKey(k) === 'note' || normalizeKey(k) === 'nota' || normalizeKey(k).includes('descri'));
+      const startDateKey = Object.keys(row).find(k => normalizeKey(k).includes('startdate') || normalizeKey(k) === 'date' || normalizeKey(k) === 'data' || normalizeKey(k).includes('datainicio'));
+      const hoursKey = Object.keys(row).find(isHoursHeader);
       const billableKey = Object.keys(row).find(k => normalizeKey(k) === 'billable' || normalizeKey(k) === 'faturavel' || normalizeKey(k) === 'faturado' || normalizeKey(k) === 'cobravel');
 
       const boardVal = boardKey ? row[boardKey] : '';
@@ -457,11 +483,13 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
       // 3. Process Description (Priority: Note > Card > Fallback)
       const noteVal = noteKey ? (row[noteKey] || '').trim() : '';
       const cardVal = cardKey ? (row[cardKey] || '').trim() : '';
+      const noteLower = normalizeKey(noteVal);
+      const cardLower = normalizeKey(cardVal);
       
       let finalDescription = '';
-      if (noteVal && noteVal !== 'No note') {
+      if (noteVal && noteLower !== 'no note' && noteLower !== 'sem nota') {
         finalDescription = noteVal;
-      } else if (cardVal && cardVal !== 'No card') {
+      } else if (cardVal && cardLower !== 'no card' && cardLower !== 'sem cartao') {
         finalDescription = cardVal;
       } else {
         finalDescription = 'Atividade Planyway';
