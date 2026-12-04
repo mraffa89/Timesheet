@@ -1,0 +1,45 @@
+export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.4.0';
+export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DATE__ : '';
+
+export const CHANGELOG_RELEASES = [
+  {
+    version: '1.4.0',
+    date: '04/12/2026',
+    title: 'Importação Planyway PT-BR, Controle de Versão & Logout Visível',
+    changes: [
+      'Corrigido bloqueio ao reenviar o mesmo arquivo CSV no importador do Planyway.',
+      'Adicionado suporte completo a cabeçalhos em português do Planyway (Quadro, Cartão, Sem cartão) e separador TAB.',
+      'Botão "Sair" destacado no rodapé da barra lateral para facilitar o logout.',
+      'Controle de versão real (package.json + data de build) com histórico de alterações (Changelog) clicável na sidebar.'
+    ]
+  },
+  {
+    version: '1.3.0',
+    date: '04/12/2026',
+    title: 'Configurações na Nuvem (Supabase) & Webhook de ISS para Automação',
+    changes: [
+      'Sincronização em nuvem (tabela system_settings no Supabase) de chaves Asaas, SMTP, Evolution API, ISS, templates e dados da empresa.',
+      'Criada API/Webhook autenticada (GET/POST /api/fiscal/iss-rates) para atualização mensal automática das alíquotas de ISS via Claude ou n8n.',
+      'Auto Deploy via HTTPS configurado entre GitHub (main) e Easypanel.'
+    ]
+  },
+  {
+    version: '1.2.0',
+    date: '06/11/2026',
+    title: 'Portal Nacional da NFS-e & Alíquotas Separadas (Prestador vs. Tomador)',
+    changes: [
+      'Adequação do agendamento de NFS-e no Asaas ao Portal Nacional (municipalServiceId: null + municipalServiceCode).',
+      'Separação completa entre a alíquota mensal de ISS do Prestador (Configurações) e a alíquota do Tomador (Cadastro do Cliente), com precisão de 6 casas decimais.',
+      'Correção do erro isTomadorIss na geração de cobranças pelo módulo Relatórios/Faturas.'
+    ]
+  },
+  {
+    version: '1.1.0',
+    date: '15/10/2026',
+    title: 'Modo Sigilo, Portal de Prestadores & Integrações',
+    changes: [
+      'Modo Sigilo expandido para Timesheet, contatos de clientes, prestadores e totais.',
+      'Envio direto de demonstrativos via SMTP com anexo PDF e notificações via Evolution API (WhatsApp).'
+    ]
+  }
+];

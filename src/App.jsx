@@ -45,6 +45,7 @@ import FreelancerManager from './components/FreelancerManager';
 import FreelancerPortal from './components/FreelancerPortal';
 
 import { defaultClients, defaultEntries } from './data/seedData';
+import { APP_VERSION, APP_BUILD_DATE, CHANGELOG_RELEASES } from './data/changelog';
 import { testSmtpConnection } from './utils/smtpService';
 import { 
   DEFAULT_EVOLUTION_NOTIFICATION_TEMPLATE, 
@@ -269,6 +270,7 @@ function App() {
 
   // Modals visibility
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [isChangelogOpen, setIsChangelogOpen] = useState(false);
   const [confirmModal, setConfirmModal] = useState({
     isOpen: false,
     title: '',
@@ -1462,24 +1464,32 @@ function App() {
             <Upload size={14} /> Importar Planyway
           </button>
 
-          <div className="flex items-center justify-between bg-gray-50 border border-gray-150 p-2.5 rounded-lg text-xs mt-1">
+          <div className="flex flex-col gap-2 bg-gray-50 border border-gray-150 p-2.5 rounded-lg text-xs mt-1">
             <div className="flex flex-col min-w-0">
               <span className="font-bold text-gray-900 truncate text-[11px]">{userSession?.email || 'Administrador'}</span>
               <span className="text-[10px] text-gray-500">Sessão Ativa</span>
             </div>
             <button 
+              type="button"
               onClick={handleLogout}
-              className="p-1.5 hover:bg-red-50 text-gray-400 hover:text-red-600 rounded-md transition-colors cursor-pointer"
-              title="Sair do Sistema"
+              className="flex items-center justify-center gap-1.5 w-full py-1.5 px-2.5 bg-white hover:bg-red-50 text-gray-700 hover:text-red-700 border border-gray-200 hover:border-red-200 rounded-md text-[11px] font-bold transition-colors cursor-pointer"
+              title="Encerrar sessão e sair do sistema"
             >
-              <LogOut size={14} />
+              <LogOut size={13} />
+              <span>Sair da Conta</span>
             </button>
           </div>
 
-          <div className="flex items-center justify-center gap-1 text-[10px] text-gray-400 mt-1">
-            <Server size={10} />
-            <span>Versão 1.0.0 Online</span>
-          </div>
+          <button
+            type="button"
+            onClick={() => setIsChangelogOpen(true)}
+            className="flex items-center justify-center gap-1.5 text-[10px] text-gray-500 hover:text-gray-900 hover:bg-gray-100 py-1 px-2 rounded-md transition-colors cursor-pointer mt-0.5"
+            title="Clique para ver o histórico de versões e atualizações"
+          >
+            <Server size={10} className="text-yellow-600" />
+            <span className="font-semibold">Versão {APP_VERSION} Online</span>
+            <span className="text-[9px] text-gray-400 underline">Changelog</span>
+          </button>
         </div>
       </nav>
 
@@ -2786,6 +2796,81 @@ function App() {
         title={confirmModal.title}
         message={confirmModal.message}
       />
+
+      {/* Changelog / Release Notes Modal */}
+      {isChangelogOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setIsChangelogOpen(false)}
+        >
+          <div
+            className="bg-white border border-gray-200 rounded-2xl p-6 max-w-lg w-full max-h-[85vh] overflow-y-auto shadow-2xl flex flex-col gap-4 animate-in fade-in-0 zoom-in-95"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <div>
+                <h3 className="font-title text-base font-bold text-gray-900 flex items-center gap-2">
+                  <Server size={16} className="text-yellow-600" />
+                  <span>Histórico de Versões</span>
+                </h3>
+                <p className="text-[11px] text-gray-500 mt-0.5">
+                  Versão ativa: <strong className="text-gray-800">v{APP_VERSION}</strong>
+                  {APP_BUILD_DATE ? ` • Build em ${APP_BUILD_DATE}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsChangelogOpen(false)}
+                className="text-gray-400 hover:text-gray-900 p-1 rounded-lg hover:bg-gray-100 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-4">
+              {CHANGELOG_RELEASES.map((rel, idx) => (
+                <div
+                  key={rel.version}
+                  className={`rounded-xl p-4 border ${
+                    idx === 0
+                      ? 'bg-yellow-50/50 border-yellow-200'
+                      : 'bg-gray-50/70 border-gray-200/80'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="text-xs font-black text-gray-900 flex items-center gap-1.5">
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        idx === 0
+                          ? 'bg-yellow-400 text-gray-950'
+                          : 'bg-gray-200 text-gray-700'
+                      }`}>
+                        v{rel.version}
+                      </span>
+                      <span>{rel.title}</span>
+                    </span>
+                    <span className="text-[10px] font-mono text-gray-500 shrink-0">{rel.date}</span>
+                  </div>
+                  <ul className="list-disc pl-4 flex flex-col gap-1 text-xs text-gray-600 leading-relaxed">
+                    {rel.changes.map((item, cIdx) => (
+                      <li key={cIdx}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex justify-end pt-2 border-t border-gray-100">
+              <button
+                type="button"
+                onClick={() => setIsChangelogOpen(false)}
+                className="px-4 py-2 bg-gray-900 hover:bg-black text-white rounded-lg text-xs font-bold cursor-pointer"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -200,6 +200,7 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
   const [selectedPreviewIds, setSelectedPreviewIds] = useState(new Set());
 
   const dialogRef = useRef(null);
+  const fileInputRef = useRef(null);
 
   useEffect(() => {
     if (!dialogRef.current) return;
@@ -235,6 +236,9 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
     setStep(1);
     setPreviewEntries([]);
     setSelectedPreviewIds(new Set());
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
     onClose();
   };
 
@@ -277,8 +281,11 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
   };
 
   const handleFileChange = (e) => {
-    if (e.target.files && e.target.files[0]) {
-      processFile(e.target.files[0]);
+    const selectedFile = e.target.files && e.target.files[0];
+    // Limpa o value imediatamente para permitir reenviar o mesmo arquivo sem o navegador ignorar o onChange
+    e.target.value = '';
+    if (selectedFile) {
+      processFile(selectedFile);
     }
   };
 
@@ -359,61 +366,69 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
   const processFile = (file) => {
     const reader = new FileReader();
     reader.onload = (e) => {
-      const text = e.target.result;
-      const { parsedHeaders, rows } = parseCSV(text);
-      
-      // Validate headers: supports English ('Board', 'TrackedTimeHours') and Portuguese ('Quadro', 'Cartão') Planyway exports
-      const hasBoard = parsedHeaders.some(isBoardHeader);
-      const hasTrackedTime = parsedHeaders.some(isHoursHeader);
-      
-      if (!hasBoard || !hasTrackedTime) {
-        alert("O arquivo CSV do Planyway deve conter pelo menos as colunas 'Board' (ou 'Quadro') e 'TrackedTimeHours' (ou 'Duration').");
-        return;
+      try {
+        const text = e.target.result;
+        const { parsedHeaders, rows } = parseCSV(text);
+        
+        // Validate headers: supports English ('Board', 'TrackedTimeHours') and Portuguese ('Quadro', 'Cartão') Planyway exports
+        const hasBoard = parsedHeaders.some(isBoardHeader);
+        const hasTrackedTime = parsedHeaders.some(isHoursHeader);
+        
+        if (!hasBoard || !hasTrackedTime) {
+          alert("O arquivo CSV do Planyway deve conter pelo menos as colunas 'Board' (ou 'Quadro') e 'TrackedTimeHours' (ou 'Duration').");
+          return;
+        }
+
+        // Store rows
+        setFile(file);
+        setCsvRows(rows);
+        
+        // Extract unique boards in the CSV
+        const boards = new Set();
+        rows.forEach(r => {
+          const boardKey = Object.keys(r).find(isBoardHeader);
+          if (boardKey && r[boardKey]) {
+            boards.add(r[boardKey]);
+          }
+        });
+        const uniqueBoardsList = Array.from(boards).sort();
+        setUniqueBoards(uniqueBoardsList);
+
+        // Pre-map boards to clients if there's a name match
+        const initialMap = {};
+        uniqueBoardsList.forEach(boardName => {
+          let bestMatch = null;
+          const bNameLower = boardName.toLowerCase();
+          
+          // Custom mapping: "2027 - CAMPANHA DE MATRÍCULAS CPR" maps to "Colégio Pedro & Rafael"
+          if (bNameLower.includes('campanha de matrículas cpr') || bNameLower.includes('campanha de matriculas cpr')) {
+            bestMatch = clients.find(c => c.name.toLowerCase().includes('pedro & rafael') || c.name.toLowerCase().includes('pedro e rafael'));
+          }
+          
+          if (!bestMatch) {
+            bestMatch = clients.find(c => {
+              const cNameLower = c.name.toLowerCase();
+              return cNameLower.includes(bNameLower) || bNameLower.includes(cNameLower);
+            });
+          }
+          
+          // Secondary fuzzy matching for CPR / Pedro / Rafael
+          if (!bestMatch && (bNameLower.includes('cpr') || bNameLower.includes('pedro') || bNameLower.includes('rafael'))) {
+            bestMatch = clients.find(c => c.name.toLowerCase().includes('pedro & rafael') || c.name.toLowerCase().includes('pedro e rafael'));
+          }
+
+          initialMap[boardName] = bestMatch ? bestMatch.id : 'ignore';
+        });
+        setBoardClientMap(initialMap);
+        
+        setStep(2);
+      } catch (err) {
+        console.error('Erro ao processar CSV do Planyway:', err);
+        alert('Erro ao ler o arquivo CSV: ' + (err?.message || 'formato inválido'));
       }
-
-      // Store rows
-      setFile(file);
-      setCsvRows(rows);
-      
-      // Extract unique boards in the CSV
-      const boards = new Set();
-      rows.forEach(r => {
-        const boardKey = Object.keys(r).find(isBoardHeader);
-        if (boardKey && r[boardKey]) {
-          boards.add(r[boardKey]);
-        }
-      });
-      const uniqueBoardsList = Array.from(boards).sort();
-      setUniqueBoards(uniqueBoardsList);
-
-      // Pre-map boards to clients if there's a name match
-      const initialMap = {};
-      uniqueBoardsList.forEach(boardName => {
-        let bestMatch = null;
-        const bNameLower = boardName.toLowerCase();
-        
-        // Custom mapping: "2027 - CAMPANHA DE MATRÍCULAS CPR" maps to "Colégio Pedro & Rafael"
-        if (bNameLower.includes('campanha de matrículas cpr') || bNameLower.includes('campanha de matriculas cpr')) {
-          bestMatch = clients.find(c => c.name.toLowerCase().includes('pedro & rafael') || c.name.toLowerCase().includes('pedro e rafael'));
-        }
-        
-        if (!bestMatch) {
-          bestMatch = clients.find(c => {
-            const cNameLower = c.name.toLowerCase();
-            return cNameLower.includes(bNameLower) || bNameLower.includes(cNameLower);
-          });
-        }
-        
-        // Secondary fuzzy matching for CPR / Pedro / Rafael
-        if (!bestMatch && (bNameLower.includes('cpr') || bNameLower.includes('pedro') || bNameLower.includes('rafael'))) {
-          bestMatch = clients.find(c => c.name.toLowerCase().includes('pedro & rafael') || c.name.toLowerCase().includes('pedro e rafael'));
-        }
-
-        initialMap[boardName] = bestMatch ? bestMatch.id : 'ignore';
-      });
-      setBoardClientMap(initialMap);
-      
-      setStep(2);
+    };
+    reader.onerror = () => {
+      alert('Não foi possível ler o arquivo selecionado. Tente novamente.');
     };
     reader.readAsText(file, 'utf-8');
   };
@@ -624,9 +639,10 @@ export default function ImportModal({ isOpen, onClose, clients, onImportComplete
                 onClick={() => document.getElementById('planyway-file-input').click()}
               >
                 <input 
+                  ref={fileInputRef}
                   id="planyway-file-input" 
                   type="file" 
-                  accept=".csv" 
+                  accept=".csv,text/csv,.tsv,.txt" 
                   className="hidden" 
                   onChange={handleFileChange}
                 />
