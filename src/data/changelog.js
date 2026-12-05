@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.5.0',
+    date: '05/12/2026',
+    title: 'Timesheet: Filtro por Mês, Subtotal Dinâmico e Ações em Massa',
+    changes: [
+      'Filtro de clientes no Timesheet agora exibe apenas os clientes com consumo de horas no mês selecionado.',
+      'Barra de subtotal dinâmico e rodapé da tabela atualizados em tempo real conforme os filtros (total, faturáveis, internos e selecionados).',
+      'Checkboxes de seleção individual e em massa ("Selecionar todos") com barra de ações em lote: Renomear (substituir tudo, localizar/substituir ou prefixo), Alterar Horas, Alterar Tipo (Billable/Interno), Mover Cliente, Alterar Data e Excluir selecionados.'
+    ]
+  },
+  {
     version: '1.4.1',
     date: '04/12/2026',
     title: 'Memória Permanente de Vínculos do Planyway (Nuvem)',

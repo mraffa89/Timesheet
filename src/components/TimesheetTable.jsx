@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Plus, Edit3, Trash2, Search, X, Sparkles, ArrowUpDown, ArrowUp, ArrowDown, ChevronDown, Check } from 'lucide-react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { Plus, Edit3, Trash2, Search, X, Sparkles, ArrowUpDown, ArrowUp, ArrowDown, ChevronDown, Check, Clock, CheckSquare, SlidersHorizontal } from 'lucide-react';
 import PrivacyToggle from './PrivacyToggle';
 
 function SearchableClientSelect({ clients = [], value, onChange, placeholder = "Pesquisar ou selecionar cliente..." }) {
@@ -86,7 +86,15 @@ function SearchableClientSelect({ clients = [], value, onChange, placeholder = "
   );
 }
 
-export default function TimesheetTable({ entries, clients, onAddEntry, onUpdateEntry, onDeleteEntry }) {
+export default function TimesheetTable({
+  entries,
+  clients,
+  onAddEntry,
+  onUpdateEntry,
+  onDeleteEntry,
+  onBatchUpdateEntries,
+  onBatchDeleteEntries
+}) {
   const [filteredEntries, setFilteredEntries] = useState([]);
   
   // Filter States
@@ -94,6 +102,20 @@ export default function TimesheetTable({ entries, clients, onAddEntry, onUpdateE
   const [filterMonth, setFilterMonth] = useState('all');
   const [filterBillable, setFilterBillable] = useState('all'); // 'all' | 'billable' | 'non-billable'
   const [searchQuery, setSearchQuery] = useState('');
+
+  // Bulk Selection & Bulk Action Modal States
+  const [selectedRowKeys, setSelectedRowKeys] = useState(new Set());
+  const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
+  const [isBulkProcessing, setIsBulkProcessing] = useState(false);
+  const [bulkActionMode, setBulkActionMode] = useState('rename'); // 'rename' | 'hours' | 'billable' | 'client' | 'date'
+  const [bulkRenameMode, setBulkRenameMode] = useState('replace_all'); // 'replace_all' | 'find_replace' | 'prefix'
+  const [bulkRenameValue, setBulkRenameValue] = useState('');
+  const [bulkFindText, setBulkFindText] = useState('');
+  const [bulkReplaceText, setBulkReplaceText] = useState('');
+  const [bulkHoursValue, setBulkHoursValue] = useState('');
+  const [bulkBillableValue, setBulkBillableValue] = useState('billable');
+  const [bulkClientId, setBulkClientId] = useState('');
+  const [bulkDateValue, setBulkDateValue] = useState('');
 
   // Table Column Sorting State
   const [sortField, setSortField] = useState('date'); // 'client' | 'date' | 'description' | 'hours' | 'billable'
@@ -112,11 +134,52 @@ export default function TimesheetTable({ entries, clients, onAddEntry, onUpdateE
   const [status, setStatus] = useState('Finalizado');
 
   const dialogRef = useRef(null);
+  const selectAllCheckboxRef = useRef(null);
 
-  // Alphabetically sorted clients list
-  const sortedClients = [...clients].sort((a, b) => 
-    (a.name || '').localeCompare(b.name || '', 'pt-BR', { sensitivity: 'base' })
-  );
+  // Helper para extrair YYYY-MM de uma data
+  const getEntryMonthKey = (entry) => {
+    const dateStr = entry.deliveryDate || entry.requestDate;
+    if (!dateStr) return '';
+    const cleanDate = String(dateStr).split(' ')[0];
+    if (cleanDate.includes('-')) {
+      const parts = cleanDate.split('-');
+      if (parts.length >= 2 && parts[0].length === 4) {
+        return `${parts[0]}-${parts[1].padStart(2, '0')}`;
+      }
+    }
+    const dateObj = new Date(cleanDate + 'T00:00:00');
+    if (isNaN(dateObj.getTime())) return '';
+    return `${dateObj.getFullYear()}-${String(dateObj.getMonth() + 1).padStart(2, '0')}`;
+  };
+
+  // Alphabetically sorted clients list (for Add/Edit & Bulk Move modals)
+  const sortedClients = useMemo(() => (
+    [...clients].sort((a, b) => 
+      (a.name || '').localeCompare(b.name || '', 'pt-BR', { sensitivity: 'base' })
+    )
+  ), [clients]);
+
+  // Apenas clientes que tiveram consumo de horas (> 0) no mês filtrado (ou em qualquer mês se "Todos os Meses")
+  const availableFilterClients = useMemo(() => {
+    const clientIdsWithHours = new Set();
+    entries.forEach(e => {
+      const h = parseFloat(e.hours) || 0;
+      if (h <= 0) return;
+      if (filterMonth !== 'all') {
+        const mk = getEntryMonthKey(e);
+        if (mk !== filterMonth) return;
+      }
+      if (e.clientId) clientIdsWithHours.add(e.clientId);
+    });
+    return sortedClients.filter(c => clientIdsWithHours.has(c.id));
+  }, [entries, sortedClients, filterMonth]);
+
+  // Se o cliente filtrado não teve horas no mês escolhido, volta para "Todos Clientes"
+  useEffect(() => {
+    if (filterClient !== 'all' && !availableFilterClients.some(c => c.id === filterClient)) {
+      setFilterClient('all');
+    }
+  }, [availableFilterClients, filterClient]);
 
   // Auto-populate first client if available on modal open
   useEffect(() => {
@@ -163,15 +226,16 @@ export default function TimesheetTable({ entries, clients, onAddEntry, onUpdateE
       if (!map.has(key)) {
         map.set(key, {
           ...entry,
+          rowKey: key,
           description: rawDesc,
-          hours: entry.hours || 0,
+          hours: parseFloat(entry.hours) || 0,
           deliveryDate: entryDate,
           requestDate: entryDate,
           rawIds: [entry.id]
         });
       } else {
         const existing = map.get(key);
-        existing.hours += (entry.hours || 0);
+        existing.hours += (parseFloat(entry.hours) || 0);
         existing.rawIds.push(entry.id);
         if (entryDate && new Date(entryDate) > new Date(existing.deliveryDate)) {
           existing.deliveryDate = entryDate;
@@ -185,21 +249,16 @@ export default function TimesheetTable({ entries, clients, onAddEntry, onUpdateE
 
   // Filter & Sort Logic
   useEffect(() => {
-    let consolidated = groupTimesheetEntries(entries);
-    let result = consolidated;
+    // Filtra por mês ANTES de consolidar para que o subtotal mensal reflita estritamente as horas daquele mês
+    let baseEntries = entries;
+    if (filterMonth !== 'all') {
+      baseEntries = baseEntries.filter(e => getEntryMonthKey(e) === filterMonth);
+    }
+
+    let result = groupTimesheetEntries(baseEntries);
 
     if (filterClient !== 'all') {
       result = result.filter(e => e.clientId === filterClient);
-    }
-
-    if (filterMonth !== 'all') {
-      result = result.filter(e => {
-        const dateStr = e.deliveryDate || e.requestDate;
-        if (!dateStr) return false;
-        const dateObj = new Date(dateStr + 'T00:00:00');
-        const monthKey = `${dateObj.getFullYear()}-${String(dateObj.getMonth() + 1).padStart(2, '0')}`;
-        return monthKey === filterMonth;
-      });
     }
 
     if (filterBillable !== 'all') {
@@ -244,7 +303,237 @@ export default function TimesheetTable({ entries, clients, onAddEntry, onUpdateE
     });
 
     setFilteredEntries(result);
+    // Remove da seleção quaisquer itens que não estão mais visíveis após mudar filtros
+    setSelectedRowKeys(prev => {
+      if (prev.size === 0) return prev;
+      const visibleKeys = new Set(result.map(r => r.rowKey));
+      const next = new Set();
+      prev.forEach(k => {
+        if (visibleKeys.has(k)) next.add(k);
+      });
+      return next.size === prev.size ? prev : next;
+    });
   }, [entries, filterClient, filterMonth, filterBillable, searchQuery, clients, sortField, sortOrder]);
+
+  // Subtotais dinâmicos conforme o filtro atual e seleção atual
+  const subtotals = useMemo(() => {
+    let totalHours = 0;
+    let billableHours = 0;
+    let nonBillableHours = 0;
+    let selectedHours = 0;
+
+    filteredEntries.forEach(e => {
+      const h = parseFloat(e.hours) || 0;
+      totalHours += h;
+      if (e.billable) billableHours += h;
+      else nonBillableHours += h;
+      if (selectedRowKeys.has(e.rowKey)) {
+        selectedHours += h;
+      }
+    });
+
+    return {
+      count: filteredEntries.length,
+      totalHours,
+      billableHours,
+      nonBillableHours,
+      selectedCount: selectedRowKeys.size,
+      selectedHours
+    };
+  }, [filteredEntries, selectedRowKeys]);
+
+  // Atualiza estado indeterminate do checkbox "Selecionar todos"
+  const allVisibleSelected = filteredEntries.length > 0 && selectedRowKeys.size === filteredEntries.length;
+  const someVisibleSelected = selectedRowKeys.size > 0 && selectedRowKeys.size < filteredEntries.length;
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      setSelectedRowKeys(new Set());
+    } else {
+      setSelectedRowKeys(new Set(filteredEntries.map(e => e.rowKey)));
+    }
+  };
+
+  const toggleSelectRow = (rowKey) => {
+    setSelectedRowKeys(prev => {
+      const next = new Set(prev);
+      if (next.has(rowKey)) next.delete(rowKey);
+      else next.add(rowKey);
+      return next;
+    });
+  };
+
+  const getSelectedEntries = () => filteredEntries.filter(e => selectedRowKeys.has(e.rowKey));
+
+  const handleBulkDeleteSelected = async () => {
+    const selected = getSelectedEntries();
+    if (selected.length === 0) return;
+
+    const allRawIds = selected.flatMap(e => (e.rawIds && e.rawIds.length > 0 ? e.rawIds : [e.id]));
+    const confirmMsg = `Deseja realmente excluir ${selected.length} ${selected.length === 1 ? 'demanda selecionada' : 'demandas selecionadas'} (${subtotals.selectedHours.toFixed(2).replace('.', ',')}h)?\n\nEsta ação não pode ser desfeita.`;
+    if (!window.confirm(confirmMsg)) return;
+
+    setIsBulkProcessing(true);
+    try {
+      if (onBatchDeleteEntries) {
+        await onBatchDeleteEntries(allRawIds);
+      } else {
+        allRawIds.forEach(id => onDeleteEntry(id));
+      }
+      setSelectedRowKeys(new Set());
+    } finally {
+      setIsBulkProcessing(false);
+    }
+  };
+
+  const handleBulkQuickBillable = async (targetBillable) => {
+    const selected = getSelectedEntries();
+    if (selected.length === 0) return;
+
+    setIsBulkProcessing(true);
+    try {
+      const updatesById = {};
+      selected.forEach(row => {
+        const ids = row.rawIds && row.rawIds.length > 0 ? row.rawIds : [row.id];
+        ids.forEach(id => {
+          updatesById[id] = { billable: targetBillable };
+        });
+      });
+
+      if (onBatchUpdateEntries) {
+        await onBatchUpdateEntries(updatesById);
+      } else {
+        for (const row of selected) {
+          await onUpdateEntry({ ...row, billable: targetBillable });
+        }
+      }
+      setSelectedRowKeys(new Set());
+    } finally {
+      setIsBulkProcessing(false);
+    }
+  };
+
+  const handleOpenBulkModal = (mode = 'rename') => {
+    const selected = getSelectedEntries();
+    if (selected.length === 0) return;
+
+    setBulkActionMode(mode);
+    setBulkRenameMode('replace_all');
+    setBulkRenameValue(selected.length === 1 ? selected[0].description : '');
+    setBulkFindText('');
+    setBulkReplaceText('');
+    setBulkHoursValue(selected.length === 1 ? Number(selected[0].hours || 0).toFixed(2) : '');
+    setBulkBillableValue('billable');
+    setBulkClientId(selected[0]?.clientId || sortedClients[0]?.id || '');
+    setBulkDateValue(selected[0]?.deliveryDate || new Date().toISOString().split('T')[0]);
+    setIsBulkModalOpen(true);
+  };
+
+  const handleApplyBulkModal = async (e) => {
+    e.preventDefault();
+    const selected = getSelectedEntries();
+    if (selected.length === 0) return;
+
+    const updatesById = {};
+    const idsToDelete = [];
+
+    if (bulkActionMode === 'rename') {
+      if (bulkRenameMode === 'replace_all') {
+        if (!bulkRenameValue.trim()) {
+          alert('Informe o novo nome para as demandas selecionadas.');
+          return;
+        }
+        const newDesc = bulkRenameValue.trim();
+        selected.forEach(row => {
+          const ids = row.rawIds && row.rawIds.length > 0 ? row.rawIds : [row.id];
+          ids.forEach(id => { updatesById[id] = { description: newDesc }; });
+        });
+      } else if (bulkRenameMode === 'find_replace') {
+        if (!bulkFindText) {
+          alert('Informe o texto que deseja localizar.');
+          return;
+        }
+        const regex = new RegExp(bulkFindText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+        selected.forEach(row => {
+          const updatedDesc = (row.description || '').replace(regex, bulkReplaceText).trim();
+          const ids = row.rawIds && row.rawIds.length > 0 ? row.rawIds : [row.id];
+          ids.forEach(id => { updatesById[id] = { description: updatedDesc || row.description }; });
+        });
+      } else if (bulkRenameMode === 'prefix') {
+        if (!bulkRenameValue.trim()) {
+          alert('Informe o prefixo que deseja adicionar.');
+          return;
+        }
+        const prefix = bulkRenameValue.trim();
+        selected.forEach(row => {
+          const updatedDesc = `${prefix} ${row.description || ''}`.trim();
+          const ids = row.rawIds && row.rawIds.length > 0 ? row.rawIds : [row.id];
+          ids.forEach(id => { updatesById[id] = { description: updatedDesc }; });
+        });
+      }
+    } else if (bulkActionMode === 'hours') {
+      const parsed = parseFloat(String(bulkHoursValue || '').replace(',', '.'));
+      if (isNaN(parsed) || parsed <= 0) {
+        alert('Informe uma quantidade de horas válida (maior que zero).');
+        return;
+      }
+      const roundedHours = parseFloat(parsed.toFixed(2));
+      selected.forEach(row => {
+        const ids = row.rawIds && row.rawIds.length > 0 ? row.rawIds : [row.id];
+        // Define o novo valor de horas no primeiro registro e remove duplicatas agrupadas da mesma linha para que o total bata exatamente
+        updatesById[ids[0]] = { hours: roundedHours };
+        if (ids.length > 1) {
+          ids.slice(1).forEach(extraId => idsToDelete.push(extraId));
+        }
+      });
+    } else if (bulkActionMode === 'billable') {
+      const targetBillable = bulkBillableValue === 'billable';
+      selected.forEach(row => {
+        const ids = row.rawIds && row.rawIds.length > 0 ? row.rawIds : [row.id];
+        ids.forEach(id => { updatesById[id] = { billable: targetBillable }; });
+      });
+    } else if (bulkActionMode === 'client') {
+      if (!bulkClientId) {
+        alert('Selecione o cliente de destino.');
+        return;
+      }
+      selected.forEach(row => {
+        const ids = row.rawIds && row.rawIds.length > 0 ? row.rawIds : [row.id];
+        ids.forEach(id => { updatesById[id] = { clientId: bulkClientId }; });
+      });
+    } else if (bulkActionMode === 'date') {
+      if (!bulkDateValue) {
+        alert('Informe a nova data.');
+        return;
+      }
+      selected.forEach(row => {
+        const ids = row.rawIds && row.rawIds.length > 0 ? row.rawIds : [row.id];
+        ids.forEach(id => { updatesById[id] = { requestDate: bulkDateValue, deliveryDate: bulkDateValue }; });
+      });
+    }
+
+    setIsBulkProcessing(true);
+    try {
+      if (onBatchUpdateEntries) {
+        await onBatchUpdateEntries(updatesById, idsToDelete);
+      } else {
+        for (const [id, data] of Object.entries(updatesById)) {
+          const existing = entries.find(item => item.id === id);
+          if (existing) await onUpdateEntry({ ...existing, ...data });
+        }
+      }
+      setIsBulkModalOpen(false);
+      setSelectedRowKeys(new Set());
+    } finally {
+      setIsBulkProcessing(false);
+    }
+  };
 
   const handleHeaderSort = (field) => {
     if (sortField === field) {
@@ -413,9 +702,14 @@ export default function TimesheetTable({ entries, clients, onAddEntry, onUpdateE
             className="bg-white border border-gray-200 rounded-lg py-2 px-3 text-xs font-semibold text-gray-700 hover:border-gray-300 focus:outline-none focus:border-gray-900 cursor-pointer transition-colors privacy-client" 
             value={filterClient} 
             onChange={(e) => setFilterClient(e.target.value)}
+            title={filterMonth === 'all' ? 'Mostrando apenas clientes com horas lançadas' : `Mostrando apenas clientes com horas em ${getMonthNamePT(filterMonth)}`}
           >
-            <option value="all">Todos Clientes</option>
-            {sortedClients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+            <option value="all">
+              {filterMonth === 'all'
+                ? `Todos Clientes com Horas (${availableFilterClients.length})`
+                : `Clientes do Mês (${availableFilterClients.length})`}
+            </option>
+            {availableFilterClients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
           </select>
 
           <select 
@@ -454,7 +748,114 @@ export default function TimesheetTable({ entries, clients, onAddEntry, onUpdateE
           )}
         </div>
 
-        {/* List Table with Clickable Header Sort */}
+        {/* Barra de Subtotal Dinâmico */}
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-gray-50/90 border border-gray-200/80 rounded-xl px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+            <div className="flex items-center gap-1.5 text-gray-600">
+              <Clock size={14} className="text-yellow-600 shrink-0" />
+              <span>Subtotal do filtro:</span>
+              <strong className="text-sm font-black text-gray-950">
+                {subtotals.totalHours.toFixed(2).replace('.', ',')}h
+              </strong>
+              <span className="text-gray-400">
+                ({subtotals.count} {subtotals.count === 1 ? 'demanda' : 'demandas'})
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 text-[11px] border-l border-gray-200 pl-3">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-yellow-50 text-yellow-800 border border-yellow-200 font-bold">
+                <Sparkles size={10} />
+                Faturáveis: {subtotals.billableHours.toFixed(2).replace('.', ',')}h
+              </span>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white text-gray-600 border border-gray-200 font-semibold">
+                Internos: {subtotals.nonBillableHours.toFixed(2).replace('.', ',')}h
+              </span>
+            </div>
+          </div>
+
+          {subtotals.selectedCount > 0 && (
+            <div className="text-[11px] font-bold text-gray-900 bg-yellow-100/80 border border-yellow-300 px-2.5 py-1 rounded-lg">
+              Selecionados: {subtotals.selectedCount} ({subtotals.selectedHours.toFixed(2).replace('.', ',')}h)
+            </div>
+          )}
+        </div>
+
+        {/* Barra de Ações em Massa (aparece quando há registros marcados) */}
+        {selectedRowKeys.size > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-gray-950 text-white rounded-xl px-4 py-3 text-xs shadow-md animate-in fade-in-0">
+            <div className="flex items-center gap-2.5">
+              <CheckSquare size={15} className="text-yellow-400 shrink-0" />
+              <span className="font-bold">
+                {selectedRowKeys.size} {selectedRowKeys.size === 1 ? 'item selecionado' : 'itens selecionados'}
+              </span>
+              <span className="text-gray-400 text-[11px]">
+                ({subtotals.selectedHours.toFixed(2).replace('.', ',')}h)
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedRowKeys(new Set())}
+                className="text-[11px] text-gray-300 hover:text-white underline ml-1 cursor-pointer"
+              >
+                Limpar seleção
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={isBulkProcessing}
+                onClick={() => handleOpenBulkModal('rename')}
+                className="px-3 py-1.5 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-lg text-[11px] font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <SlidersHorizontal size={12} />
+                <span>Renomear / Editar em Massa</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isBulkProcessing}
+                onClick={() => handleOpenBulkModal('hours')}
+                className="px-2.5 py-1.5 bg-white/10 hover:bg-white/20 text-white rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Clock size={12} />
+                <span>Alterar Horas</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isBulkProcessing}
+                onClick={() => handleBulkQuickBillable(true)}
+                className="px-2.5 py-1.5 bg-white/10 hover:bg-yellow-500/20 text-yellow-300 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                title="Marcar todos os selecionados como Faturáveis (Billable)"
+              >
+                <Sparkles size={11} />
+                <span>Billable</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isBulkProcessing}
+                onClick={() => handleBulkQuickBillable(false)}
+                className="px-2.5 py-1.5 bg-white/10 hover:bg-white/20 text-gray-200 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                title="Marcar todos os selecionados como Internos (Não cobrados)"
+              >
+                Interno
+              </button>
+
+              <button
+                type="button"
+                disabled={isBulkProcessing}
+                onClick={handleBulkDeleteSelected}
+                className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 size={12} />
+                <span>Excluir ({selectedRowKeys.size})</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* List Table with Clickable Header Sort & Bulk Selection */}
         {filteredEntries.length === 0 ? (
           <div className="py-12 text-center flex flex-col items-center justify-center gap-1.5">
             <p className="text-gray-400 text-sm">Nenhum lançamento encontrado para os filtros selecionados.</p>
@@ -467,6 +868,17 @@ export default function TimesheetTable({ entries, clients, onAddEntry, onUpdateE
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="bg-gray-50 border-b border-gray-150 text-gray-500 font-bold uppercase tracking-wider font-title select-none">
+                  <th className="py-3 px-3 text-center w-10">
+                    <input
+                      ref={selectAllCheckboxRef}
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAllVisible}
+                      aria-label="Selecionar todos os lançamentos visíveis"
+                      title={allVisibleSelected ? 'Desmarcar todos' : 'Selecionar todos visíveis'}
+                      className="w-4 h-4 accent-yellow-500 rounded border-gray-300 cursor-pointer align-middle"
+                    />
+                  </th>
                   <th 
                     className="py-3 px-4 cursor-pointer hover:bg-gray-100 transition-colors"
                     onClick={() => handleHeaderSort('client')}
@@ -506,44 +918,74 @@ export default function TimesheetTable({ entries, clients, onAddEntry, onUpdateE
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 bg-white">
-                {filteredEntries.map((entry) => (
-                  <tr key={entry.id} className="hover:bg-gray-50/50 transition-colors">
-                    <td className="py-3 px-4 font-semibold text-gray-900 privacy-client">{getClientName(entry.clientId)}</td>
-                    <td className="py-3 px-4 text-gray-500 whitespace-nowrap">{formatDate(entry.deliveryDate || entry.requestDate)}</td>
-                    <td className="py-3 px-4 max-w-[320px] text-gray-700 font-medium break-words leading-relaxed">{entry.description}</td>
-                    <td className="py-3 px-4 font-bold text-gray-900 whitespace-nowrap">{entry.hours.toFixed(2).replace('.', ',')}h</td>
-                    <td className="py-3 px-4">
-                      {entry.billable ? (
-                        <span className="inline-flex items-center gap-0.5 px-2 py-0.5 bg-yellow-50 text-yellow-700 border border-yellow-100 rounded-full font-semibold">
-                          <Sparkles size={8} /> Billable
-                        </span>
-                      ) : (
-                        <span className="inline-flex px-2 py-0.5 bg-gray-50 text-gray-400 border border-gray-100 rounded-full font-semibold">
-                          Interno (Não cobrado)
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-center">
-                      <div className="flex items-center justify-center gap-1">
-                        <button 
-                          className="p-1 border border-gray-100 rounded text-gray-400 hover:text-gray-900 hover:bg-gray-50 cursor-pointer" 
-                          onClick={() => handleOpenEditModal(entry)}
-                          title="Editar lançamento"
-                        >
-                          <Edit3 size={12} />
-                        </button>
-                        <button 
-                          className="p-1 border border-gray-100 rounded text-gray-400 hover:text-red-600 hover:bg-red-50 cursor-pointer" 
-                          onClick={() => handleDeleteGroupedEntry(entry)}
-                          title="Excluir lançamento"
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {filteredEntries.map((entry) => {
+                  const isSelected = selectedRowKeys.has(entry.rowKey);
+                  return (
+                    <tr
+                      key={entry.rowKey || entry.id}
+                      className={`transition-colors ${
+                        isSelected ? 'bg-yellow-50/60 hover:bg-yellow-50' : 'hover:bg-gray-50/50'
+                      }`}
+                    >
+                      <td className="py-3 px-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectRow(entry.rowKey)}
+                          aria-label={`Selecionar ${entry.description}`}
+                          className="w-4 h-4 accent-yellow-500 rounded border-gray-300 cursor-pointer align-middle"
+                        />
+                      </td>
+                      <td className="py-3 px-4 font-semibold text-gray-900 privacy-client">{getClientName(entry.clientId)}</td>
+                      <td className="py-3 px-4 text-gray-500 whitespace-nowrap">{formatDate(entry.deliveryDate || entry.requestDate)}</td>
+                      <td className="py-3 px-4 max-w-[320px] text-gray-700 font-medium break-words leading-relaxed">{entry.description}</td>
+                      <td className="py-3 px-4 font-bold text-gray-900 whitespace-nowrap">{entry.hours.toFixed(2).replace('.', ',')}h</td>
+                      <td className="py-3 px-4">
+                        {entry.billable ? (
+                          <span className="inline-flex items-center gap-0.5 px-2 py-0.5 bg-yellow-50 text-yellow-700 border border-yellow-100 rounded-full font-semibold">
+                            <Sparkles size={8} /> Billable
+                          </span>
+                        ) : (
+                          <span className="inline-flex px-2 py-0.5 bg-gray-50 text-gray-400 border border-gray-100 rounded-full font-semibold">
+                            Interno (Não cobrado)
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-center">
+                        <div className="flex items-center justify-center gap-1">
+                          <button 
+                            className="p-1 border border-gray-100 rounded text-gray-400 hover:text-gray-900 hover:bg-gray-50 cursor-pointer" 
+                            onClick={() => handleOpenEditModal(entry)}
+                            title="Editar lançamento"
+                          >
+                            <Edit3 size={12} />
+                          </button>
+                          <button 
+                            className="p-1 border border-gray-100 rounded text-gray-400 hover:text-red-600 hover:bg-red-50 cursor-pointer" 
+                            onClick={() => handleDeleteGroupedEntry(entry)}
+                            title="Excluir lançamento"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
+              <tfoot>
+                <tr className="bg-gray-50 border-t-2 border-gray-200 font-bold text-gray-900">
+                  <td colSpan="4" className="py-3 px-4 text-right text-gray-600">
+                    Subtotal ({subtotals.count} {subtotals.count === 1 ? 'demanda' : 'demandas'}):
+                  </td>
+                  <td className="py-3 px-4 font-black text-gray-950 whitespace-nowrap text-sm">
+                    {subtotals.totalHours.toFixed(2).replace('.', ',')}h
+                  </td>
+                  <td colSpan="2" className="py-3 px-4 text-[11px] text-gray-500 font-semibold">
+                    Faturáveis: <span className="text-yellow-700 font-bold">{subtotals.billableHours.toFixed(2).replace('.', ',')}h</span> • Internos: {subtotals.nonBillableHours.toFixed(2).replace('.', ',')}h
+                  </td>
+                </tr>
+              </tfoot>
             </table>
           </div>
         )}
@@ -666,6 +1108,218 @@ export default function TimesheetTable({ entries, clients, onAddEntry, onUpdateE
           </div>
         </form>
       </dialog>
+
+      {/* Modal de Ações em Massa */}
+      {isBulkModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !isBulkProcessing && setIsBulkModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-gray-200 rounded-2xl p-6 max-w-md w-full shadow-2xl flex flex-col gap-4 animate-in fade-in-0 zoom-in-95"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <div>
+                <h3 className="font-title text-base font-bold text-gray-900">Edição em Massa</h3>
+                <p className="text-xs text-gray-500">
+                  Aplicando em <strong>{selectedRowKeys.size}</strong> {selectedRowKeys.size === 1 ? 'demanda selecionada' : 'demandas selecionadas'} ({subtotals.selectedHours.toFixed(2).replace('.', ',')}h)
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isBulkProcessing}
+                onClick={() => setIsBulkModalOpen(false)}
+                className="text-gray-400 hover:text-gray-900 p-1 rounded-lg hover:bg-gray-100 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {/* Abas de ação */}
+            <div className="flex flex-wrap gap-1.5 bg-gray-100 p-1 rounded-xl text-[11px] font-bold">
+              {[
+                { id: 'rename', label: 'Renomear' },
+                { id: 'hours', label: 'Alterar Horas' },
+                { id: 'billable', label: 'Tipo' },
+                { id: 'client', label: 'Cliente' },
+                { id: 'date', label: 'Data' }
+              ].map(tab => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setBulkActionMode(tab.id)}
+                  className={`flex-1 py-1.5 px-2 rounded-lg transition-all cursor-pointer ${
+                    bulkActionMode === tab.id
+                      ? 'bg-white text-gray-950 shadow-2xs'
+                      : 'text-gray-500 hover:text-gray-800'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <form onSubmit={handleApplyBulkModal} className="flex flex-col gap-4">
+              {bulkActionMode === 'rename' && (
+                <div className="flex flex-col gap-3">
+                  <div className="flex flex-col gap-1">
+                    <label className="text-xs font-semibold text-gray-700" htmlFor="bulk-rename-mode">Modo de renomeação</label>
+                    <select
+                      id="bulk-rename-mode"
+                      value={bulkRenameMode}
+                      onChange={(e) => setBulkRenameMode(e.target.value)}
+                      className="border border-gray-200 rounded-lg p-2.5 text-xs font-semibold bg-white focus:outline-none focus:border-gray-900"
+                    >
+                      <option value="replace_all">Definir o mesmo nome para todas selecionadas</option>
+                      <option value="find_replace">Localizar e substituir texto</option>
+                      <option value="prefix">Adicionar prefixo no início do nome</option>
+                    </select>
+                  </div>
+
+                  {bulkRenameMode === 'find_replace' ? (
+                    <>
+                      <div className="flex flex-col gap-1">
+                        <label className="text-xs font-semibold text-gray-700" htmlFor="bulk-find">Localizar texto</label>
+                        <input
+                          id="bulk-find"
+                          type="text"
+                          value={bulkFindText}
+                          onChange={(e) => setBulkFindText(e.target.value)}
+                          placeholder="Ex: Reunião"
+                          className="border border-gray-200 rounded-lg p-2.5 text-xs bg-white focus:outline-none focus:border-gray-900"
+                          required
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <label className="text-xs font-semibold text-gray-700" htmlFor="bulk-replace">Substituir por</label>
+                        <input
+                          id="bulk-replace"
+                          type="text"
+                          value={bulkReplaceText}
+                          onChange={(e) => setBulkReplaceText(e.target.value)}
+                          placeholder="Ex: Call Estratégica"
+                          className="border border-gray-200 rounded-lg p-2.5 text-xs bg-white focus:outline-none focus:border-gray-900"
+                        />
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      <label className="text-xs font-semibold text-gray-700" htmlFor="bulk-rename-val">
+                        {bulkRenameMode === 'prefix' ? 'Prefixo a adicionar' : 'Novo nome da demanda'}
+                      </label>
+                      <input
+                        id="bulk-rename-val"
+                        type="text"
+                        value={bulkRenameValue}
+                        onChange={(e) => setBulkRenameValue(e.target.value)}
+                        placeholder={bulkRenameMode === 'prefix' ? 'Ex: [Assessoria Comercial]' : 'Ex: Assessoria Comercial CPR'}
+                        className="border border-gray-200 rounded-lg p-2.5 text-xs bg-white focus:outline-none focus:border-gray-900"
+                        required
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {bulkActionMode === 'hours' && (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-gray-700" htmlFor="bulk-hours-val">
+                    Nova quantidade de horas (por demanda selecionada)
+                  </label>
+                  <input
+                    id="bulk-hours-val"
+                    type="text"
+                    inputMode="decimal"
+                    value={bulkHoursValue}
+                    onChange={(e) => setBulkHoursValue(e.target.value.replace(/[^0-9.,]/g, ''))}
+                    placeholder="Ex: 1,50"
+                    className="border border-gray-200 rounded-lg p-2.5 text-sm font-mono font-bold bg-white focus:outline-none focus:border-gray-900"
+                    required
+                  />
+                  <span className="text-[11px] text-gray-500">
+                    Define este valor exato em horas para cada uma das {selectedRowKeys.size} demandas selecionadas.
+                  </span>
+                </div>
+              )}
+
+              {bulkActionMode === 'billable' && (
+                <div className="flex flex-col gap-2">
+                  <label className="text-xs font-semibold text-gray-700">Novo tipo de lançamento</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setBulkBillableValue('billable')}
+                      className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                        bulkBillableValue === 'billable'
+                          ? 'bg-yellow-50 border-yellow-400 text-yellow-900 ring-1 ring-yellow-400'
+                          : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                      }`}
+                    >
+                      <Sparkles size={13} /> Faturável (Billable)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBulkBillableValue('internal')}
+                      className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                        bulkBillableValue === 'internal'
+                          ? 'bg-gray-100 border-gray-900 text-gray-950 ring-1 ring-gray-900'
+                          : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                      }`}
+                    >
+                      Interno (Não cobrado)
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {bulkActionMode === 'client' && (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-gray-700">Mover demandas selecionadas para o cliente</label>
+                  <SearchableClientSelect
+                    clients={clients}
+                    value={bulkClientId}
+                    onChange={(id) => setBulkClientId(id)}
+                    placeholder="Selecione o cliente de destino..."
+                  />
+                </div>
+              )}
+
+              {bulkActionMode === 'date' && (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-semibold text-gray-700" htmlFor="bulk-date-val">Nova data para as demandas selecionadas</label>
+                  <input
+                    id="bulk-date-val"
+                    type="date"
+                    value={bulkDateValue}
+                    onChange={(e) => setBulkDateValue(e.target.value)}
+                    className="border border-gray-200 rounded-lg p-2.5 text-sm bg-white focus:outline-none focus:border-gray-900"
+                    required
+                  />
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 border-t border-gray-100 pt-3">
+                <button
+                  type="button"
+                  disabled={isBulkProcessing}
+                  onClick={() => setIsBulkModalOpen(false)}
+                  className="px-4 py-2 border border-gray-200 text-gray-700 hover:bg-gray-50 rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={isBulkProcessing}
+                  className="px-4 py-2 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {isBulkProcessing ? 'Aplicando...' : `Aplicar em ${selectedRowKeys.size} ${selectedRowKeys.size === 1 ? 'item' : 'itens'}`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

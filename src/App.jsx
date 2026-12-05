@@ -942,6 +942,60 @@ function App() {
     });
   };
 
+  const handleBatchUpdateEntries = async (updatesById = {}, idsToDelete = []) => {
+    const deleteSet = new Set(idsToDelete || []);
+    const updateEntriesList = Object.entries(updatesById || {});
+    if (updateEntriesList.length === 0 && deleteSet.size === 0) return;
+
+    if (isOnline) {
+      try {
+        await Promise.all([
+          ...updateEntriesList.map(([id, data]) => {
+            const existing = entries.find(e => e.id === id);
+            if (!existing) return Promise.resolve(null);
+            const { id: _id, created_at, rawIds, ...rest } = { ...existing, ...data };
+            return updateEntryDb(id, rest);
+          }),
+          ...Array.from(deleteSet).map(id => deleteEntryDb(id))
+        ]);
+      } catch (err) {
+        alert("Erro ao atualizar lançamentos em massa no Supabase: " + err.message);
+        return;
+      }
+    }
+
+    const nextEntries = entries
+      .filter(e => !deleteSet.has(e.id))
+      .map(e => (updatesById[e.id] ? { ...e, ...updatesById[e.id] } : e));
+
+    setEntries(nextEntries);
+    saveEntries(nextEntries);
+  };
+
+  const handleBatchDeleteEntries = async (entryIds = []) => {
+    if (!entryIds || entryIds.length === 0) return;
+    const idSet = new Set(entryIds);
+
+    if (isOnline) {
+      try {
+        const db = getSupabaseInstance();
+        if (db) {
+          const { error } = await db.from('entries').delete().in('id', Array.from(idSet));
+          if (error) throw error;
+        } else {
+          await Promise.all(Array.from(idSet).map(id => deleteEntryDb(id)));
+        }
+      } catch (err) {
+        alert("Erro ao excluir lançamentos em massa no Supabase: " + err.message);
+        return;
+      }
+    }
+
+    const nextEntries = entries.filter(e => !idSet.has(e.id));
+    setEntries(nextEntries);
+    saveEntries(nextEntries);
+  };
+
   // Bulk CSV Import completed
   const handleImportComplete = async (importedEntries) => {
     if (isOnline) {
@@ -1561,6 +1615,8 @@ function App() {
               onAddEntry={handleAddEntry}
               onUpdateEntry={handleUpdateEntry}
               onDeleteEntry={handleDeleteEntry}
+              onBatchUpdateEntries={handleBatchUpdateEntries}
+              onBatchDeleteEntries={handleBatchDeleteEntries}
             />
           )}
 
