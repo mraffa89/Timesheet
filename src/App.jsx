@@ -164,6 +164,16 @@ function App() {
   const [entries, setEntries] = useState([]);
   const [freelancers, setFreelancers] = useState([]);
   const [freelancerTasks, setFreelancerTasks] = useState([]);
+  const [extraRevenues, setExtraRevenues] = useState(() => {
+    try {
+      const saved = localStorage.getItem('raffa_extra_revenues_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (_) {}
+    return [];
+  });
   const [isLoading, setIsLoading] = useState(true);
   const [isOnline, setIsOnline] = useState(false);
   const [asaasToken, setAsaasToken] = useState(localStorage.getItem('raffa_asaas_token') || '');
@@ -434,6 +444,10 @@ function App() {
                   localStorage.setItem('raffa_planyway_board_map_v1', JSON.stringify(cloudSettings.raffa_planyway_board_map_v1));
                 }
               }
+              if (Array.isArray(cloudSettings.raffa_extra_revenues_v1)) {
+                setExtraRevenues(cloudSettings.raffa_extra_revenues_v1);
+                localStorage.setItem('raffa_extra_revenues_v1', JSON.stringify(cloudSettings.raffa_extra_revenues_v1));
+              }
 
               // 2. Migração automática: envia para o Supabase chaves que já existiam localmente e ainda não estão na nuvem
               const backfill = {};
@@ -441,7 +455,12 @@ function App() {
                 if (cloudSettings[key] === undefined) {
                   const localVal = localStorage.getItem(key);
                   if (localVal !== null && localVal !== '') {
-                    if (key === 'raffa_company_info' || key === 'raffa_service_categories_v1' || key === 'raffa_planyway_board_map_v1') {
+                    if (
+                      key === 'raffa_company_info' ||
+                      key === 'raffa_service_categories_v1' ||
+                      key === 'raffa_planyway_board_map_v1' ||
+                      key === 'raffa_extra_revenues_v1'
+                    ) {
                       try {
                         backfill[key] = JSON.parse(localVal);
                       } catch (_) {}
@@ -493,6 +512,29 @@ function App() {
   const saveFreelancerTasks = (newTasks) => {
     setFreelancerTasks(newTasks);
     localStorage.setItem('raffa_freelancer_tasks_v1', JSON.stringify(newTasks));
+  };
+
+  const saveExtraRevenues = (nextRevenues) => {
+    setExtraRevenues(nextRevenues);
+    localStorage.setItem('raffa_extra_revenues_v1', JSON.stringify(nextRevenues));
+    syncSettingsToCloud({ raffa_extra_revenues_v1: nextRevenues });
+  };
+
+  const handleAddExtraRevenue = (revData) => {
+    const newRev = {
+      ...revData,
+      id: `rev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: new Date().toISOString()
+    };
+    saveExtraRevenues([newRev, ...extraRevenues]);
+  };
+
+  const handleUpdateExtraRevenue = (updatedRev) => {
+    saveExtraRevenues(extraRevenues.map(r => r.id === updatedRev.id ? updatedRev : r));
+  };
+
+  const handleDeleteExtraRevenue = (revId) => {
+    saveExtraRevenues(extraRevenues.filter(r => r.id !== revId));
   };
 
   const loadLocalStorageFallback = () => {
@@ -1564,6 +1606,10 @@ function App() {
             <Dashboard 
               entries={entries} 
               clients={clients} 
+              extraRevenues={extraRevenues}
+              onAddExtraRevenue={handleAddExtraRevenue}
+              onUpdateExtraRevenue={handleUpdateExtraRevenue}
+              onDeleteExtraRevenue={handleDeleteExtraRevenue}
               onNavigateToTab={(tab) => setActiveTab(tab)} 
               onUpdateClient={handleUpdateClient}
               onDeleteClient={handleDeleteClient}

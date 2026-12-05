@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.6.0',
+    date: '05/12/2026',
+    title: 'Receitas Extras por Cliente no Dashboard (Pontual e Recorrente)',
+    changes: [
+      'Adicionado botão "+ Receita Extra" no Dashboard para lançar dividendos, assessorias comerciais, projetos fechados ou bônus por cliente.',
+      'Suporte a receitas pontuais (1 mês) ou recorrentes por período (ex: 3 meses consecutivos cadastrados uma única vez).',
+      'Faturamento total do período, ranking de clientes e retorno real (R$/h) agora somam automaticamente Fee Fixo + Jobs Faturáveis + Receitas Extras do mês, salvos na nuvem (Supabase).'
+    ]
+  },
+  {
     version: '1.5.0',
     date: '05/12/2026',
     title: 'Timesheet: Filtro por Mês, Subtotal Dinâmico e Ações em Massa',
