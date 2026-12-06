@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock,
   TrendingUp,
+  TrendingDown,
   Calendar,
   ExternalLink,
   Search,
@@ -15,14 +16,35 @@ import {
   ChevronRight,
   AlertCircle,
   BellRing,
-  Sparkles,
-  FileText
+  Plus,
+  Edit3,
+  Trash2,
+  Percent,
+  Receipt,
+  EyeOff,
+  Eye,
+  RotateCcw
 } from 'lucide-react';
-import { fetchAsaasFinancialSnapshot, advanceDateByAsaasCycle } from '../utils/asaasIntegration';
+import {
+  fetchAsaasFinancialSnapshot,
+  advanceDateByAsaasCycle,
+  fetchLatestIpca12m,
+  renewAsaasSubscription
+} from '../utils/asaasIntegration';
 import { formatCpfCnpj } from '../utils/cnpjLookup';
 import PrivacyToggle from './PrivacyToggle';
 
 const SNAPSHOT_CACHE_KEY = 'raffa_asaas_financial_snapshot_v1';
+
+const EXPENSE_CATEGORIES = [
+  'Freelancers / Prestadores',
+  'Ferramentas / Softwares',
+  'Impostos / Contabilidade',
+  'Infraestrutura / Servidor',
+  'Marketing / Anúncios',
+  'Administrativo',
+  'Outro'
+];
 
 const CYCLE_LABELS = {
   WEEKLY: 'Semanal',
@@ -60,6 +82,7 @@ function formatDateBr(iso) {
 function formatMonthLabelPT(ym, short = false) {
   if (!ym || !ym.includes('-')) return ym || '';
   const [y, m] = ym.split('-').map(Number);
+  if (isNaN(y) || isNaN(m)) return ym;
   const d = new Date(y, m - 1, 1);
   if (short) {
     const mon = d.toLocaleDateString('pt-BR', { month: 'short' }).replace('.', '');
@@ -78,7 +101,7 @@ function getDaysUntil(isoDate) {
   return Math.round((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
 }
 
-function getMonthRangeKeys(monthsPast = 1, monthsFuture = 6) {
+function getMonthRangeKeys(monthsPast = 3, monthsFuture = 6) {
   const now = new Date();
   const keys = [];
   for (let i = -monthsPast; i <= monthsFuture; i++) {
@@ -88,19 +111,57 @@ function getMonthRangeKeys(monthsPast = 1, monthsFuture = 6) {
   return keys;
 }
 
-function getRevenueMatchForMonth(rev, targetYm) {
-  if (!rev?.startMonth || !targetYm) return false;
-  const [sY, sM] = rev.startMonth.split('-').map(Number);
+function getMonthDiff(startYm, targetYm) {
+  if (!startYm || !targetYm || !startYm.includes('-') || !targetYm.includes('-')) return -999;
+  const [sY, sM] = startYm.split('-').map(Number);
   const [tY, tM] = targetYm.split('-').map(Number);
-  const diff = (tY - sY) * 12 + (tM - sM);
+  return (tY - sY) * 12 + (tM - sM);
+}
+
+function addMonthsYm(startYm, delta) {
+  if (!startYm || !startYm.includes('-')) return '';
+  const [y, m] = startYm.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function getMonthsBetween(startYm, endYm) {
+  if (!startYm || !endYm) return [];
+  const diff = getMonthDiff(startYm, endYm);
+  if (diff < 0) return [startYm];
+  const capped = Math.min(diff, 36);
+  const list = [];
+  for (let i = 0; i <= capped; i++) {
+    list.push(addMonthsYm(startYm, i));
+  }
+  return list;
+}
+
+function isRevenueActiveInMonth(rev, targetYm) {
+  if (!rev?.startMonth || !targetYm) return false;
+  const diff = getMonthDiff(rev.startMonth, targetYm);
   const count = Math.max(1, parseInt(rev.monthsCount, 10) || 1);
   return diff >= 0 && diff < count;
+}
+
+function isExpenseActiveInMonth(exp, targetYm) {
+  if (!exp?.startMonth || !targetYm) return false;
+  const diff = getMonthDiff(exp.startMonth, targetYm);
+  if (diff < 0) return false;
+  if (exp.recurrence === 'once') return diff === 0;
+  if (exp.recurrence === 'period') {
+    const count = Math.max(1, parseInt(exp.monthsCount, 10) || 1);
+    return diff < count;
+  }
+  // 'monthly' (recorrente contínuo, com endMonth opcional)
+  if (exp.endMonth && targetYm > exp.endMonth) return false;
+  return true;
 }
 
 function getStatusBadge(item) {
   if (item.source === 'projection') {
     return {
-      label: 'Projeção Assinatura',
+      label: item.assumedRenewal ? 'Projeção (Renovação)' : 'Projeção Assinatura',
       className: 'bg-indigo-50 text-indigo-700 border-indigo-200'
     };
   }
@@ -128,16 +189,37 @@ function getStatusBadge(item) {
   };
 }
 
+function buildFirstRenewalDescription({ baseDescription, oldValue, newValue, ipcaPct, extraPct, ipcaCompetencia }) {
+  const totalPct = (Number(ipcaPct) || 0) + (Number(extraPct) || 0);
+  const pctStr = totalPct.toFixed(2).replace('.', ',');
+  const ipcaStr = (Number(ipcaPct) || 0).toFixed(2).replace('.', ',');
+  const extraStr = (Number(extraPct) || 0).toFixed(2).replace('.', ',');
+  const compPart = ipcaCompetencia ? ` ref. ${ipcaCompetencia}` : '';
+  const detailPct = (Number(extraPct) || 0) > 0
+    ? `IPCA 12m${compPart}: ${ipcaStr}% + ${extraStr}% adicional`
+    : `IPCA 12m${compPart}: ${ipcaStr}%`;
+
+  const base = (baseDescription || 'Prestação de Serviços Mensal').trim();
+  return `RENOVAÇÃO CONTRATUAL — Reajuste aplicado: ${pctStr}% (${detailPct}) | Valor anterior: ${formatCurrency(oldValue)} -> Novo valor: ${formatCurrency(newValue)}. ${base}`;
+}
+
 export default function FinancialFlow({
   clients = [],
   extraRevenues = [],
+  expenses = [],
+  onAddExpense,
+  onUpdateExpense,
+  onDeleteExpense,
+  excludedProjectionSubs = [],
+  onToggleExcludeProjectionSub,
+  freelancers = [],
+  freelancerTasks = [],
   onNavigateToTab,
   onRenewalAlertCountChange
 }) {
-  const currentMonthKey = useMemo(() => {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  }, []);
+  const nowObj = useMemo(() => new Date(), []);
+  const currentMonthKey = `${nowObj.getFullYear()}-${String(nowObj.getMonth() + 1).padStart(2, '0')}`;
+  const prevMonthKey = useMemo(() => addMonthsYm(currentMonthKey, -1), [currentMonthKey]);
 
   const [snapshot, setSnapshot] = useState(() => {
     try {
@@ -150,27 +232,62 @@ export default function FinancialFlow({
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncError, setSyncError] = useState('');
 
-  // Controles de visualização
-  const [horizonMonths, setHorizonMonths] = useState(6); // 6 | 12
+  // Filtros gerais do topo: 'current_month' | 'prev_month' | 'select_month' | 'custom_range'
+  const [periodFilter, setPeriodFilter] = useState('current_month');
   const [selectedMonth, setSelectedMonth] = useState(currentMonthKey);
-  const [activeSubTab, setActiveSubTab] = useState('month'); // 'month' | 'subscriptions'
+  const [customStartMonth, setCustomStartMonth] = useState(addMonthsYm(currentMonthKey, -2));
+  const [customEndMonth, setCustomEndMonth] = useState(currentMonthKey);
+
+  // Horizonte do gráfico de linhas (padrão: 3 meses atrás e 6 meses à frente)
+  const [futureHorizon, setFutureHorizon] = useState(6); // 6 | 12
+  const [activeSubTab, setActiveSubTab] = useState('month'); // 'month' | 'subscriptions' | 'expenses'
   const [monthViewMode, setMonthViewMode] = useState('clients'); // 'clients' | 'charges'
-  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'received' | 'pending' | 'overdue' | 'projection'
+  const [statusFilter, setStatusFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [renewalWindowDays, setRenewalWindowDays] = useState(30); // 30 | 60
   const [includeExtraRevenues, setIncludeExtraRevenues] = useState(true);
+  const [includeFreelancerCosts, setIncludeFreelancerCosts] = useState(true);
   const [hoveredMonthKey, setHoveredMonthKey] = useState(null);
 
-  // Modal de detalhes de cliente / cobranças
+  // Modal de detalhes de cliente
   const [selectedCustomerId, setSelectedCustomerId] = useState(null);
 
+  // Modal de Renovação de Assinatura (com IPCA 12m automático)
+  const [renewingSub, setRenewingSub] = useState(null);
+  const [ipcaLoading, setIpcaLoading] = useState(false);
+  const [ipcaInfo, setIpcaInfo] = useState(null); // { value, competencia, date }
+  const [renewIpcaPct, setRenewIpcaPct] = useState('0');
+  const [renewExtraPct, setRenewExtraPct] = useState('0');
+  const [renewNewValue, setRenewNewValue] = useState('');
+  const [renewCustomValueEdited, setRenewCustomValueEdited] = useState(false);
+  const [renewPaymentsCount, setRenewPaymentsCount] = useState('12');
+  const [renewFirstDueDate, setRenewFirstDueDate] = useState('');
+  const [renewCycle, setRenewCycle] = useState('MONTHLY');
+  const [renewBillingType, setRenewBillingType] = useState('BOLETO');
+  const [renewFirstDesc, setRenewFirstDesc] = useState('');
+  const [renewFirstDescEdited, setRenewFirstDescEdited] = useState(false);
+  const [renewStandardDesc, setRenewStandardDesc] = useState('');
+  const [isSubmittingRenewal, setIsSubmittingRenewal] = useState(false);
+
+  // Modal / Form de Custos & Despesas
+  const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
+  const [editingExpense, setEditingExpense] = useState(null);
+  const [expDesc, setExpDesc] = useState('');
+  const [expCategory, setExpCategory] = useState(EXPENSE_CATEGORIES[1]);
+  const [expAmount, setExpAmount] = useState('');
+  const [expRecurrence, setExpRecurrence] = useState('monthly'); // 'monthly' | 'once' | 'period'
+  const [expStartMonth, setExpStartMonth] = useState(currentMonthKey);
+  const [expEndMonth, setExpEndMonth] = useState('');
+  const [expMonthsCount, setExpMonthsCount] = useState('3');
+
   const hasAsaasToken = !!(localStorage.getItem('raffa_asaas_token') || '').trim();
+  const excludedSubSet = useMemo(() => new Set(excludedProjectionSubs || []), [excludedProjectionSubs]);
 
   const handleSyncAsaas = async () => {
     setIsSyncing(true);
     setSyncError('');
     try {
-      const data = await fetchAsaasFinancialSnapshot({ monthsPast: 2, monthsFuture: 12 });
+      const data = await fetchAsaasFinancialSnapshot({ monthsPast: 3, monthsFuture: 12 });
       setSnapshot(data);
       try {
         localStorage.setItem(SNAPSHOT_CACHE_KEY, JSON.stringify(data));
@@ -182,29 +299,48 @@ export default function FinancialFlow({
     }
   };
 
-  // Sincronização automática inicial caso haja token e ainda não exista snapshot em cache
   useEffect(() => {
     if (hasAsaasToken && !snapshot && !isSyncing) {
       handleSyncAsaas();
     }
   }, [hasAsaasToken]);
 
-  const monthKeys = useMemo(() => getMonthRangeKeys(1, horizonMonths), [horizonMonths]);
+  // 3 meses para trás + 6 (ou 12) meses para frente
+  const chartMonthKeys = useMemo(() => getMonthRangeKeys(3, futureHorizon), [futureHorizon]);
 
-  // Garante que o mês selecionado existe no horizonte atual
-  useEffect(() => {
-    if (!monthKeys.includes(selectedMonth)) {
-      setSelectedMonth(currentMonthKey);
+  // Meses ativos conforme o filtro geral do topo
+  const activePeriodMonths = useMemo(() => {
+    if (periodFilter === 'current_month') return [currentMonthKey];
+    if (periodFilter === 'prev_month') return [prevMonthKey];
+    if (periodFilter === 'select_month') return [selectedMonth || currentMonthKey];
+    // custom_range
+    const start = customStartMonth <= customEndMonth ? customStartMonth : customEndMonth;
+    const end = customStartMonth <= customEndMonth ? customEndMonth : customStartMonth;
+    return getMonthsBetween(start, end);
+  }, [periodFilter, currentMonthKey, prevMonthKey, selectedMonth, customStartMonth, customEndMonth]);
+
+  const activePeriodLabel = useMemo(() => {
+    if (activePeriodMonths.length === 1) {
+      return formatMonthLabelPT(activePeriodMonths[0]);
     }
-  }, [monthKeys, selectedMonth, currentMonthKey]);
+    const first = activePeriodMonths[0];
+    const last = activePeriodMonths[activePeriodMonths.length - 1];
+    return `${formatMonthLabelPT(first, true)} até ${formatMonthLabelPT(last, true)} (${activePeriodMonths.length} meses)`;
+  }, [activePeriodMonths]);
 
-  // Calcula alertas de assinaturas vencendo (próximos 30 ou 60 dias)
+  // União de todos os meses que precisamos calcular (gráfico + período filtrado)
+  const allComputedMonthKeys = useMemo(() => {
+    const set = new Set([...chartMonthKeys, ...activePeriodMonths]);
+    return Array.from(set).sort();
+  }, [chartMonthKeys, activePeriodMonths]);
+
+  // Assinaturas enriquecidas + alertas de renovação
   const { subscriptionsWithAlerts, expiringSoonCount30, expiringSoonList, mrrTotal } = useMemo(() => {
     const subs = snapshot?.subscriptions || [];
     let mrr = 0;
 
     const enriched = subs.map(sub => {
-      // Calcula equivalência mensal para MRR
+      const isExcluded = excludedSubSet.has(sub.id);
       const cycleMultiplier = {
         WEEKLY: 4.33,
         BIWEEKLY: 2.16,
@@ -214,15 +350,18 @@ export default function FinancialFlow({
         SEMIANNUALLY: 1 / 6,
         YEARLY: 1 / 12
       }[String(sub.cycle || 'MONTHLY').toUpperCase()] || 1;
-      mrr += (parseFloat(sub.value) || 0) * cycleMultiplier;
+      if (!isExcluded) {
+        mrr += (parseFloat(sub.value) || 0) * cycleMultiplier;
+      }
 
       const endDateRef = sub.endDate || sub.computedEndDate || null;
       const daysUntilEnd = endDateRef ? getDaysUntil(endDateRef) : null;
-      const isExpiring30 = daysUntilEnd !== null && daysUntilEnd <= 30;
-      const isExpiringWindow = daysUntilEnd !== null && daysUntilEnd <= renewalWindowDays;
+      const isExpiring30 = !isExcluded && daysUntilEnd !== null && daysUntilEnd <= 30;
+      const isExpiringWindow = !isExcluded && daysUntilEnd !== null && daysUntilEnd <= renewalWindowDays;
 
       return {
         ...sub,
+        isExcluded,
         endDateRef,
         daysUntilEnd,
         isExpiring30,
@@ -230,8 +369,8 @@ export default function FinancialFlow({
       };
     });
 
-    // Ordena: alertas de vencimento mais urgente primeiro, depois maior valor
     enriched.sort((a, b) => {
+      if (a.isExcluded !== b.isExcluded) return a.isExcluded ? 1 : -1;
       if (a.daysUntilEnd !== null && b.daysUntilEnd === null) return -1;
       if (a.daysUntilEnd === null && b.daysUntilEnd !== null) return 1;
       if (a.daysUntilEnd !== null && b.daysUntilEnd !== null && a.daysUntilEnd !== b.daysUntilEnd) {
@@ -240,16 +379,13 @@ export default function FinancialFlow({
       return (b.value || 0) - (a.value || 0);
     });
 
-    const count30 = enriched.filter(s => s.isExpiring30).length;
-    const listWindow = enriched.filter(s => s.isExpiringWindow);
-
     return {
       subscriptionsWithAlerts: enriched,
-      expiringSoonCount30: count30,
-      expiringSoonList: listWindow,
+      expiringSoonCount30: enriched.filter(s => s.isExpiring30).length,
+      expiringSoonList: enriched.filter(s => s.isExpiringWindow),
       mrrTotal: mrr
     };
-  }, [snapshot, renewalWindowDays]);
+  }, [snapshot, renewalWindowDays, excludedSubSet]);
 
   useEffect(() => {
     if (onRenewalAlertCountChange) {
@@ -257,15 +393,15 @@ export default function FinancialFlow({
     }
   }, [expiringSoonCount30, onRenewalAlertCountChange]);
 
-  // Motor de Fluxo de Caixa Mês a Mês (sem duplicidade entre cobranças emitidas e projeções de assinatura)
-  const { monthlyDataMap, monthlySeries, allFlowItems } = useMemo(() => {
+  // Motor completo: Receitas (Asaas + Projeção contínua + Receitas Extras) + Custos (Manuais + Freelancers)
+  const { monthlyDataMap, chartSeries, allFlowItems } = useMemo(() => {
     const payments = snapshot?.payments || [];
     const subscriptions = snapshot?.subscriptions || [];
-    const horizonSet = new Set(monthKeys);
-    const maxHorizonYm = monthKeys[monthKeys.length - 1];
+    const monthSet = new Set(allComputedMonthKeys);
+    const maxYm = allComputedMonthKeys[allComputedMonthKeys.length - 1] || currentMonthKey;
 
     const map = {};
-    monthKeys.forEach(ym => {
+    allComputedMonthKeys.forEach(ym => {
       map[ym] = {
         monthKey: ym,
         label: formatMonthLabelPT(ym),
@@ -275,31 +411,34 @@ export default function FinancialFlow({
         overdue: 0,
         projected: 0,
         extra: 0,
-        total: 0,
-        items: []
+        grossTotal: 0,
+        expensesManual: 0,
+        expensesFreelancers: 0,
+        expensesTotal: 0,
+        netProfit: 0,
+        profitMargin: 0,
+        items: [],
+        expenseItems: []
       };
     });
 
-    // Conjunto para evitar projetar assinatura em um mês onde o Asaas já emitiu a cobrança real
+    // Rastreia cobranças já emitidas por assinatura e por cliente+mês para evitar duplicar quando houver renovação
     const emittedSubMonths = new Set();
+    const emittedCustomerFutureMonths = new Set();
 
-    // 1. Cobranças reais emitidas no Asaas
+    // 1. Cobranças reais do Asaas
     payments.forEach(p => {
       if (!p.dueDate) return;
       const ym = p.dueDate.slice(0, 7);
-      if (p.subscription) {
-        emittedSubMonths.add(`${p.subscription}___${ym}`);
+      if (p.subscription) emittedSubMonths.add(`${p.subscription}___${ym}`);
+      if (p.customer && ym >= currentMonthKey) {
+        emittedCustomerFutureMonths.add(`${p.customer}___${ym}`);
       }
-      if (!horizonSet.has(ym)) return;
+      if (!monthSet.has(ym)) return;
 
-      const bucket = map[ym];
       const val = parseFloat(p.value) || 0;
-      const item = {
-        ...p,
-        monthKey: ym,
-        source: 'payment'
-      };
-      bucket.items.push(item);
+      const bucket = map[ym];
+      bucket.items.push({ ...p, monthKey: ym, source: 'payment' });
 
       if (RECEIVED_STATUSES.includes(p.status)) {
         bucket.received += val;
@@ -310,29 +449,35 @@ export default function FinancialFlow({
       }
     });
 
-    // 2. Projeção futura das assinaturas ativas (até endDate / maxPayments / limite do horizonte)
-    subscriptions.forEach(sub => {
-      if (!sub.nextDueDate || (parseFloat(sub.value) || 0) <= 0) return;
+    // 2. Projeção futura das assinaturas ativas:
+    // Por padrão, TODAS as assinaturas (mesmo as que vão vencer) continuam projetadas com valor atual,
+    // a menos que o usuário exclua da projeção ou já tenha renovado (outra assinatura/cobrança futura para o mesmo cliente).
+    // Ordenamos assinaturas por nextDueDate mais recente / maior valor para que, em caso de renovação, a nova prevaleça.
+    const sortedSubsForProj = [...subscriptions].sort((a, b) => (b.dateCreated || '').localeCompare(a.dateCreated || ''));
+    const projectedCustomerSubMonths = new Set();
+
+    sortedSubsForProj.forEach(sub => {
+      if (excludedSubSet.has(sub.id)) return;
+      const val = parseFloat(sub.value) || 0;
+      if (!sub.nextDueDate || val <= 0) return;
 
       const endLimitDate = sub.endDate || sub.computedEndDate || null;
-      const maxSteps = sub.remainingPayments !== null
-        ? Math.min(sub.remainingPayments + 2, 24)
-        : 24;
-
       let cursorDate = sub.nextDueDate;
-      let projectedCount = 0;
 
       for (let step = 0; step < 36; step++) {
         if (!cursorDate) break;
         const ym = cursorDate.slice(0, 7);
-        if (ym > maxHorizonYm) break;
-        if (endLimitDate && cursorDate > endLimitDate) break;
-        if (sub.remainingPayments !== null && projectedCount >= maxSteps) break;
+        if (ym > maxYm) break;
 
-        if (horizonSet.has(ym) && ym >= currentMonthKey) {
-          const dedupKey = `${sub.id}___${ym}`;
-          if (!emittedSubMonths.has(dedupKey)) {
-            const val = parseFloat(sub.value) || 0;
+        if (monthSet.has(ym) && ym >= currentMonthKey) {
+          const isAfterEnd = !!(endLimitDate && cursorDate > endLimitDate);
+          const subKey = `${sub.id}___${ym}`;
+          const custKey = `${sub.customer}___${ym}`;
+
+          // Se já passou do fim do contrato antigo, só projeta renovação presumida se o cliente ainda não tiver nova assinatura/cobrança naquele mês
+          const skipBecauseAlreadyRenewed = isAfterEnd && (emittedCustomerFutureMonths.has(custKey) || projectedCustomerSubMonths.has(custKey));
+
+          if (!emittedSubMonths.has(subKey) && !skipBecauseAlreadyRenewed) {
             map[ym].projected += val;
             map[ym].items.push({
               id: `proj-${sub.id}-${cursorDate}`,
@@ -347,10 +492,11 @@ export default function FinancialFlow({
               description: `${sub.description || 'Assinatura Mensal'} (${CYCLE_LABELS[sub.cycle] || 'Mensal'})`,
               invoiceUrl: '',
               monthKey: ym,
-              source: 'projection'
+              source: 'projection',
+              assumedRenewal: isAfterEnd
             });
-            emittedSubMonths.add(dedupKey);
-            projectedCount++;
+            emittedSubMonths.add(subKey);
+            projectedCustomerSubMonths.add(custKey);
           }
         }
 
@@ -358,11 +504,11 @@ export default function FinancialFlow({
       }
     });
 
-    // 3. Receitas Extras locais (opcional)
-    if (includeExtraRevenues && Array.isArray(extraRevenues) && extraRevenues.length > 0) {
-      monthKeys.forEach(ym => {
+    // 3. Receitas Extras locais
+    if (includeExtraRevenues && Array.isArray(extraRevenues)) {
+      allComputedMonthKeys.forEach(ym => {
         extraRevenues.forEach(rev => {
-          if (!getRevenueMatchForMonth(rev, ym)) return;
+          if (!isRevenueActiveInMonth(rev, ym)) return;
           const val = parseFloat(rev.amount) || 0;
           if (val <= 0) return;
           const localClient = clients.find(c => c.id === rev.clientId);
@@ -386,32 +532,123 @@ export default function FinancialFlow({
       });
     }
 
-    const series = monthKeys.map(ym => {
-      const b = map[ym];
-      b.total = b.received + b.pending + b.overdue + b.projected + b.extra;
-      b.items.sort((a, bItem) => (a.dueDate || '').localeCompare(bItem.dueDate || ''));
-      return b;
+    // 4. Custos / Despesas manuais (recorrentes e pontuais)
+    allComputedMonthKeys.forEach(ym => {
+      (expenses || []).forEach(exp => {
+        if (!isExpenseActiveInMonth(exp, ym)) return;
+        const val = parseFloat(exp.amount) || 0;
+        if (val <= 0) return;
+        map[ym].expensesManual += val;
+        map[ym].expenseItems.push({
+          ...exp,
+          amount: val,
+          monthKey: ym,
+          source: 'manual'
+        });
+      });
     });
 
-    const flatItems = series.flatMap(s => s.items);
-    return { monthlyDataMap: map, monthlySeries: series, allFlowItems: flatItems };
-  }, [snapshot, monthKeys, currentMonthKey, includeExtraRevenues, extraRevenues, clients]);
+    // 5. Custos automáticos de Freelancers (módulo Prestadores)
+    if (includeFreelancerCosts && Array.isArray(freelancerTasks) && freelancerTasks.length > 0) {
+      const freelaMap = new Map((freelancers || []).map(f => [f.id, f]));
+      freelancerTasks.forEach(task => {
+        const refDate = task.paymentDate || task.actualDeliveryDate || task.expectedDueDate || task.requestDate;
+        if (!refDate || !String(refDate).includes('-')) return;
+        const ym = String(refDate).slice(0, 7);
+        if (!monthSet.has(ym)) return;
 
-  const activeMonthData = monthlyDataMap[selectedMonth] || {
-    monthKey: selectedMonth,
-    label: formatMonthLabelPT(selectedMonth),
-    received: 0,
-    pending: 0,
-    overdue: 0,
-    projected: 0,
-    extra: 0,
-    total: 0,
-    items: []
-  };
+        const freela = freelaMap.get(task.freelancerId);
+        const rate = parseFloat(freela?.hourlyRate) || 0;
+        const hrs = parseFloat(task.hours) || 0;
+        const val = task.paymentValue ? parseFloat(task.paymentValue) : (hrs * rate);
+        if (!val || val <= 0) return;
 
-  // Filtragem dos itens do mês selecionado
-  const filteredMonthItems = useMemo(() => {
-    return (activeMonthData.items || []).filter(item => {
+        map[ym].expensesFreelancers += val;
+        map[ym].expenseItems.push({
+          id: `freela-task-${task.id}`,
+          description: `${task.title || 'Demanda Freelancer'} (${freela?.name || 'Prestador'})`,
+          category: 'Freelancers / Prestadores',
+          amount: val,
+          recurrence: 'once',
+          startMonth: ym,
+          monthKey: ym,
+          source: 'freelancer_task',
+          status: task.status
+        });
+      });
+    }
+
+    // Consolida totais de cada mês
+    allComputedMonthKeys.forEach(ym => {
+      const b = map[ym];
+      b.grossTotal = b.received + b.pending + b.overdue + b.projected + b.extra;
+      b.expensesTotal = b.expensesManual + b.expensesFreelancers;
+      b.netProfit = b.grossTotal - b.expensesTotal;
+      b.profitMargin = b.grossTotal > 0 ? (b.netProfit / b.grossTotal) * 100 : 0;
+      b.items.sort((a, bItem) => (a.dueDate || '').localeCompare(bItem.dueDate || ''));
+    });
+
+    const chartList = chartMonthKeys.map(ym => map[ym]).filter(Boolean);
+    const flatItems = allComputedMonthKeys.flatMap(ym => map[ym]?.items || []);
+    return { monthlyDataMap: map, chartSeries: chartList, allFlowItems: flatItems };
+  }, [
+    snapshot,
+    allComputedMonthKeys,
+    chartMonthKeys,
+    currentMonthKey,
+    excludedSubSet,
+    includeExtraRevenues,
+    extraRevenues,
+    clients,
+    expenses,
+    includeFreelancerCosts,
+    freelancers,
+    freelancerTasks
+  ]);
+
+  // Agregado do período selecionado nos filtros gerais do topo
+  const activePeriodData = useMemo(() => {
+    const agg = {
+      received: 0,
+      pending: 0,
+      overdue: 0,
+      projected: 0,
+      extra: 0,
+      grossTotal: 0,
+      expensesManual: 0,
+      expensesFreelancers: 0,
+      expensesTotal: 0,
+      netProfit: 0,
+      profitMargin: 0,
+      items: [],
+      expenseItems: []
+    };
+
+    activePeriodMonths.forEach(ym => {
+      const m = monthlyDataMap[ym];
+      if (!m) return;
+      agg.received += m.received;
+      agg.pending += m.pending;
+      agg.overdue += m.overdue;
+      agg.projected += m.projected;
+      agg.extra += m.extra;
+      agg.grossTotal += m.grossTotal;
+      agg.expensesManual += m.expensesManual;
+      agg.expensesFreelancers += m.expensesFreelancers;
+      agg.expensesTotal += m.expensesTotal;
+      agg.items.push(...m.items);
+      agg.expenseItems.push(...m.expenseItems);
+    });
+
+    agg.netProfit = agg.grossTotal - agg.expensesTotal;
+    agg.profitMargin = agg.grossTotal > 0 ? (agg.netProfit / agg.grossTotal) * 100 : 0;
+    agg.items.sort((a, b) => (a.dueDate || '').localeCompare(b.dueDate || ''));
+    return agg;
+  }, [activePeriodMonths, monthlyDataMap]);
+
+  // Filtragem dos itens do período selecionado
+  const filteredPeriodItems = useMemo(() => {
+    return (activePeriodData.items || []).filter(item => {
       if (statusFilter === 'received' && !RECEIVED_STATUSES.includes(item.status)) return false;
       if (statusFilter === 'pending' && !(item.source === 'payment' && !RECEIVED_STATUSES.includes(item.status) && item.status !== 'OVERDUE')) return false;
       if (statusFilter === 'overdue' && item.status !== 'OVERDUE') return false;
@@ -419,18 +656,16 @@ export default function FinancialFlow({
 
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
-        const nameMatch = (item.customerName || '').toLowerCase().includes(q);
-        const descMatch = (item.description || '').toLowerCase().includes(q);
-        return nameMatch || descMatch;
+        return (item.customerName || '').toLowerCase().includes(q) || (item.description || '').toLowerCase().includes(q);
       }
       return true;
     });
-  }, [activeMonthData.items, statusFilter, searchQuery]);
+  }, [activePeriodData.items, statusFilter, searchQuery]);
 
-  // Agrupamento por cliente para o mês selecionado
-  const groupedMonthClients = useMemo(() => {
+  // Agrupamento por cliente no período selecionado
+  const groupedPeriodClients = useMemo(() => {
     const map = new Map();
-    filteredMonthItems.forEach(item => {
+    filteredPeriodItems.forEach(item => {
       const key = item.customer || item.customerName;
       if (!map.has(key)) {
         map.set(key, {
@@ -454,9 +689,9 @@ export default function FinancialFlow({
       g.items.push(item);
     });
     return Array.from(map.values()).sort((a, b) => b.total - a.total);
-  }, [filteredMonthItems]);
+  }, [filteredPeriodItems]);
 
-  // Detalhes completos do cliente selecionado no modal
+  // Modal de detalhes do cliente
   const selectedCustomerDetail = useMemo(() => {
     if (!selectedCustomerId) return null;
     const customerObj = snapshot?.customersMap?.[selectedCustomerId] || null;
@@ -478,24 +713,261 @@ export default function FinancialFlow({
       return acc;
     }, { total: 0, received: 0, pending: 0, overdue: 0, projected: 0 });
 
-    return {
-      customerId: selectedCustomerId,
-      name,
-      cnpj,
-      email,
-      subscriptions: customerSubs,
-      items: customerItems,
-      totals
-    };
+    return { customerId: selectedCustomerId, name, cnpj, email, subscriptions: customerSubs, items: customerItems, totals };
   }, [selectedCustomerId, snapshot, subscriptionsWithAlerts, allFlowItems]);
 
-  const maxChartTotal = useMemo(() => {
-    const maxVal = Math.max(...monthlySeries.map(m => m.total), 1000);
-    return maxVal * 1.12;
-  }, [monthlySeries]);
+  // Abrir Modal de Renovação de Assinatura + buscar IPCA 12m do Banco Central
+  const handleOpenRenewalModal = async (sub) => {
+    setRenewingSub(sub);
+    setRenewCustomValueEdited(false);
+    setRenewFirstDescEdited(false);
+    setRenewExtraPct('0');
+    setRenewPaymentsCount(String(sub.maxPayments || 12));
+    setRenewCycle(sub.cycle || 'MONTHLY');
+    setRenewBillingType(sub.billingType || 'BOLETO');
+    setRenewStandardDesc(sub.description || 'Prestação de Serviços Mensal');
 
-  const overdueCountActiveMonth = (activeMonthData.items || []).filter(i => i.status === 'OVERDUE').length;
-  const receivedPct = activeMonthData.total > 0 ? Math.round((activeMonthData.received / activeMonthData.total) * 100) : 0;
+    const baseDate = sub.endDateRef || sub.nextDueDate || new Date().toISOString().split('T')[0];
+    const suggestedFirstDue = advanceDateByAsaasCycle(baseDate, sub.cycle || 'MONTHLY', 1) || baseDate;
+    setRenewFirstDueDate(suggestedFirstDue);
+
+    // Se já temos IPCA carregado em memória, usa imediatamente; caso contrário consulta BCB
+    if (ipcaInfo) {
+      const ipcaVal = ipcaInfo.value;
+      setRenewIpcaPct(String(ipcaVal).replace('.', ','));
+      const calcNewVal = Number((sub.value * (1 + ipcaVal / 100)).toFixed(2));
+      setRenewNewValue(String(calcNewVal).replace('.', ','));
+      setRenewFirstDesc(buildFirstRenewalDescription({
+        baseDescription: sub.description,
+        oldValue: sub.value,
+        newValue: calcNewVal,
+        ipcaPct: ipcaVal,
+        extraPct: 0,
+        ipcaCompetencia: ipcaInfo.competencia
+      }));
+      return;
+    }
+
+    setRenewIpcaPct('0');
+    setRenewNewValue(String(sub.value).replace('.', ','));
+    setRenewFirstDesc(buildFirstRenewalDescription({
+      baseDescription: sub.description,
+      oldValue: sub.value,
+      newValue: sub.value,
+      ipcaPct: 0,
+      extraPct: 0,
+      ipcaCompetencia: ''
+    }));
+
+    setIpcaLoading(true);
+    try {
+      const data = await fetchLatestIpca12m();
+      setIpcaInfo(data);
+      const ipcaVal = Number(data.value) || 0;
+      setRenewIpcaPct(String(ipcaVal).replace('.', ','));
+      const calcNewVal = Number((sub.value * (1 + ipcaVal / 100)).toFixed(2));
+      setRenewNewValue(String(calcNewVal).replace('.', ','));
+      setRenewFirstDesc(buildFirstRenewalDescription({
+        baseDescription: sub.description,
+        oldValue: sub.value,
+        newValue: calcNewVal,
+        ipcaPct: ipcaVal,
+        extraPct: 0,
+        ipcaCompetencia: data.competencia
+      }));
+    } catch (err) {
+      console.warn('Aviso ao consultar IPCA 12m:', err);
+    } finally {
+      setIpcaLoading(false);
+    }
+  };
+
+  // Recalcula novo valor e descrição da 1ª fatura quando IPCA ou % extra mudam
+  useEffect(() => {
+    if (!renewingSub) return;
+    const ipcaNum = parseFloat(String(renewIpcaPct || '0').replace(',', '.')) || 0;
+    const extraNum = parseFloat(String(renewExtraPct || '0').replace(',', '.')) || 0;
+    const totalPct = ipcaNum + extraNum;
+    const computedVal = Number((renewingSub.value * (1 + totalPct / 100)).toFixed(2));
+
+    if (!renewCustomValueEdited) {
+      setRenewNewValue(String(computedVal).replace('.', ','));
+    }
+
+    const effectiveNewVal = renewCustomValueEdited
+      ? (parseFloat(String(renewNewValue || '0').replace(',', '.')) || computedVal)
+      : computedVal;
+
+    if (!renewFirstDescEdited) {
+      setRenewFirstDesc(buildFirstRenewalDescription({
+        baseDescription: renewStandardDesc,
+        oldValue: renewingSub.value,
+        newValue: effectiveNewVal,
+        ipcaPct: ipcaNum,
+        extraPct: extraNum,
+        ipcaCompetencia: ipcaInfo?.competencia || ''
+      }));
+    }
+  }, [renewIpcaPct, renewExtraPct, renewStandardDesc, renewNewValue, renewCustomValueEdited, renewFirstDescEdited, renewingSub, ipcaInfo]);
+
+  const handleConfirmRenewal = async (e) => {
+    e.preventDefault();
+    if (!renewingSub) return;
+    const parsedNewVal = parseFloat(String(renewNewValue || '').replace(',', '.'));
+    if (isNaN(parsedNewVal) || parsedNewVal <= 0) {
+      alert('Informe um novo valor válido maior que zero.');
+      return;
+    }
+
+    setIsSubmittingRenewal(true);
+    try {
+      const res = await renewAsaasSubscription({
+        customerId: renewingSub.customer,
+        newValue: parsedNewVal,
+        firstDueDate: renewFirstDueDate,
+        totalPayments: parseInt(renewPaymentsCount, 10) || 0,
+        cycle: renewCycle,
+        billingType: renewBillingType,
+        firstInvoiceDescription: renewFirstDesc.trim(),
+        standardDescription: renewStandardDesc.trim()
+      });
+
+      alert(
+        `✓ Renovação cadastrada com sucesso no Asaas para ${renewingSub.customerName}!\n\n` +
+        `• 1ª Fatura (com texto de reajuste): ${formatDateBr(renewFirstDueDate)} — ${formatCurrency(parsedNewVal)}\n` +
+        (res.subscriptionId
+          ? `• Assinatura das demais parcelas criada a partir de ${formatDateBr(res.nextSubscriptionDueDate)} com o texto padrão.`
+          : '• Cobrança única de renovação criada.')
+      );
+      setRenewingSub(null);
+      handleSyncAsaas();
+    } catch (err) {
+      alert('Erro ao cadastrar renovação no Asaas: ' + err.message);
+    } finally {
+      setIsSubmittingRenewal(false);
+    }
+  };
+
+  // Handlers de Custos / Despesas
+  const handleOpenExpenseModal = (expToEdit = null) => {
+    if (expToEdit) {
+      setEditingExpense(expToEdit);
+      setExpDesc(expToEdit.description || '');
+      setExpCategory(expToEdit.category || EXPENSE_CATEGORIES[1]);
+      setExpAmount(String(expToEdit.amount || '').replace('.', ','));
+      setExpRecurrence(expToEdit.recurrence || 'monthly');
+      setExpStartMonth(expToEdit.startMonth || currentMonthKey);
+      setExpEndMonth(expToEdit.endMonth || '');
+      setExpMonthsCount(String(expToEdit.monthsCount || 3));
+    } else {
+      setEditingExpense(null);
+      setExpDesc('');
+      setExpCategory(EXPENSE_CATEGORIES[1]);
+      setExpAmount('');
+      setExpRecurrence('monthly');
+      setExpStartMonth(activePeriodMonths[0] || currentMonthKey);
+      setExpEndMonth('');
+      setExpMonthsCount('3');
+    }
+    setIsExpenseModalOpen(true);
+  };
+
+  const handleSubmitExpense = (e) => {
+    e.preventDefault();
+    const rawStr = String(expAmount || '').trim();
+    const val = rawStr.includes(',')
+      ? parseFloat(rawStr.replace(/\./g, '').replace(',', '.'))
+      : parseFloat(rawStr);
+
+    if (!expDesc.trim()) {
+      alert('Informe uma descrição para o custo/despesa.');
+      return;
+    }
+    if (isNaN(val) || val <= 0) {
+      alert('Informe um valor válido maior que zero.');
+      return;
+    }
+
+    const payload = {
+      description: expDesc.trim(),
+      category: expCategory,
+      amount: Number(val.toFixed(2)),
+      recurrence: expRecurrence,
+      startMonth: expStartMonth || currentMonthKey,
+      endMonth: expRecurrence === 'monthly' ? (expEndMonth || '') : '',
+      monthsCount: expRecurrence === 'period' ? Math.max(1, parseInt(expMonthsCount, 10) || 1) : 1
+    };
+
+    if (editingExpense && onUpdateExpense) {
+      onUpdateExpense({ ...editingExpense, ...payload });
+    } else if (onAddExpense) {
+      onAddExpense(payload);
+    }
+    setIsExpenseModalOpen(false);
+    setEditingExpense(null);
+  };
+
+  // Coordenadas do Gráfico de Linhas SVG (Bruto, Custos e Lucro Líquido)
+  const lineChartGeometry = useMemo(() => {
+    const W = 960;
+    const H = 260;
+    const padL = 62;
+    const padR = 28;
+    const padT = 26;
+    const padB = 42;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const allVals = chartSeries.flatMap(m => [m.grossTotal, m.expensesTotal, m.netProfit]);
+    const minVal = Math.min(0, ...allVals);
+    const maxVal = Math.max(1000, ...allVals) * 1.12;
+    const range = Math.max(1, maxVal - minVal);
+
+    const getY = (v) => padT + plotH - ((v - minVal) / range) * plotH;
+    const count = Math.max(1, chartSeries.length);
+    const stepX = count > 1 ? plotW / (count - 1) : 0;
+
+    const points = chartSeries.map((m, idx) => {
+      const x = count > 1 ? padL + idx * stepX : padL + plotW / 2;
+      return {
+        ...m,
+        x,
+        yGross: getY(m.grossTotal),
+        yExpenses: getY(m.expensesTotal),
+        yNet: getY(m.netProfit)
+      };
+    });
+
+    const yTicks = [0, 0.25, 0.5, 0.75, 1].map(t => {
+      const v = minVal + range * t;
+      return { value: v, y: getY(v) };
+    });
+
+    return {
+      W,
+      H,
+      padL,
+      padR,
+      padT,
+      padB,
+      zeroY: getY(0),
+      points,
+      yTicks,
+      grossLine: points.map(p => `${p.x},${p.yGross}`).join(' '),
+      expensesLine: points.map(p => `${p.x},${p.yExpenses}`).join(' '),
+      netLine: points.map(p => `${p.x},${p.yNet}`).join(' ')
+    };
+  }, [chartSeries]);
+
+  const hoveredPoint = useMemo(
+    () => lineChartGeometry.points.find(p => p.monthKey === hoveredMonthKey) || null,
+    [lineChartGeometry.points, hoveredMonthKey]
+  );
+
+  const overdueCountActive = (activePeriodData.items || []).filter(i => i.status === 'OVERDUE').length;
+  const receivedPct = activePeriodData.grossTotal > 0
+    ? Math.round((activePeriodData.received / activePeriodData.grossTotal) * 100)
+    : 0;
 
   return (
     <div className="flex flex-col gap-6">
@@ -507,33 +979,21 @@ export default function FinancialFlow({
             <span>Financeiro & Fluxo de Caixa</span>
           </h1>
           <p className="text-sm text-gray-500">
-            Previsibilidade mês a mês sincronizada com o Asaas (cobranças emitidas, assinaturas ativas e alertas de renovação).
+            Previsibilidade de faturamento bruto, custos, lucro líquido e renovações sincronizadas com o Asaas.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <PrivacyToggle />
 
-          <div className="inline-flex bg-gray-100 p-1 rounded-lg text-xs font-semibold">
-            <button
-              type="button"
-              onClick={() => setHorizonMonths(6)}
-              className={`px-2.5 py-1 rounded-md cursor-pointer transition-all ${
-                horizonMonths === 6 ? 'bg-white text-gray-950 font-bold shadow-2xs' : 'text-gray-500 hover:text-gray-900'
-              }`}
-            >
-              6 meses
-            </button>
-            <button
-              type="button"
-              onClick={() => setHorizonMonths(12)}
-              className={`px-2.5 py-1 rounded-md cursor-pointer transition-all ${
-                horizonMonths === 12 ? 'bg-white text-gray-950 font-bold shadow-2xs' : 'text-gray-500 hover:text-gray-900'
-              }`}
-            >
-              12 meses
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => handleOpenExpenseModal(null)}
+            className="flex items-center gap-1.5 px-3.5 py-2 bg-gray-900 hover:bg-black text-white rounded-lg text-xs font-bold shadow-xs transition-colors cursor-pointer"
+          >
+            <Plus size={14} />
+            <span>Lançar Custo</span>
+          </button>
 
           <button
             type="button"
@@ -542,12 +1002,101 @@ export default function FinancialFlow({
             className="flex items-center gap-1.5 px-4 py-2 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-lg text-xs font-bold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
           >
             <RefreshCw size={14} className={isSyncing ? 'animate-spin' : ''} />
-            <span>{isSyncing ? 'Sincronizando Asaas...' : 'Sincronizar Asaas'}</span>
+            <span>{isSyncing ? 'Sincronizando...' : 'Sincronizar Asaas'}</span>
           </button>
         </div>
       </div>
 
-      {/* Aviso se Token do Asaas não estiver configurado */}
+      {/* Filtros Gerais do Topo (Mês Atual, Último Mês, Selecionar Mês, Período Personalizado) */}
+      <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-2xs flex flex-col xl:flex-row items-start xl:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2">
+            <div className="p-2 bg-gray-50 text-gray-700 rounded-xl border border-gray-200">
+              <Calendar size={17} />
+            </div>
+            <div>
+              <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Período Analisado</span>
+              <span className="text-sm font-bold text-gray-900">{activePeriodLabel}</span>
+            </div>
+          </div>
+
+          <div className="inline-flex flex-wrap bg-gray-100 p-1 rounded-xl text-xs font-semibold">
+            {[
+              { id: 'current_month', label: 'Mês Atual' },
+              { id: 'prev_month', label: 'Último Mês' },
+              { id: 'select_month', label: 'Selecionar Mês' },
+              { id: 'custom_range', label: 'Período Personalizado' }
+            ].map(opt => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setPeriodFilter(opt.id)}
+                className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
+                  periodFilter === opt.id
+                    ? 'bg-white text-gray-950 font-bold shadow-2xs'
+                    : 'text-gray-500 hover:text-gray-900'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {periodFilter === 'select_month' && (
+            <input
+              type="month"
+              value={selectedMonth}
+              onChange={(e) => setSelectedMonth(e.target.value)}
+              className="bg-gray-50 border border-gray-200 rounded-xl px-3 py-1.5 text-xs font-bold text-gray-800 focus:outline-none focus:border-gray-900"
+            />
+          )}
+
+          {periodFilter === 'custom_range' && (
+            <div className="flex items-center gap-2 text-xs">
+              <input
+                type="month"
+                value={customStartMonth}
+                onChange={(e) => setCustomStartMonth(e.target.value)}
+                className="bg-gray-50 border border-gray-200 rounded-xl px-2.5 py-1.5 text-xs font-bold text-gray-800 focus:outline-none focus:border-gray-900"
+              />
+              <span className="text-gray-400 font-bold">até</span>
+              <input
+                type="month"
+                value={customEndMonth}
+                onChange={(e) => setCustomEndMonth(e.target.value)}
+                className="bg-gray-50 border border-gray-200 rounded-xl px-2.5 py-1.5 text-xs font-bold text-gray-800 focus:outline-none focus:border-gray-900"
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold text-gray-600">
+          {freelancerTasks.length > 0 && (
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeFreelancerCosts}
+                onChange={(e) => setIncludeFreelancerCosts(e.target.checked)}
+                className="w-3.5 h-3.5 accent-yellow-500 rounded cursor-pointer"
+              />
+              <span>Incluir Freelancers</span>
+            </label>
+          )}
+          {extraRevenues.length > 0 && (
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeExtraRevenues}
+                onChange={(e) => setIncludeExtraRevenues(e.target.checked)}
+                className="w-3.5 h-3.5 accent-yellow-500 rounded cursor-pointer"
+              />
+              <span>Incluir Receitas Extras</span>
+            </label>
+          )}
+        </div>
+      </div>
+
+      {/* Aviso se Token Asaas não configurado */}
       {!hasAsaasToken && (
         <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
@@ -555,7 +1104,7 @@ export default function FinancialFlow({
             <div>
               <h3 className="text-sm font-bold text-amber-950">Chave de API do Asaas não configurada</h3>
               <p className="text-xs text-amber-800 mt-0.5">
-                Configure seu Token do Asaas na aba Configurações para sincronizar cobranças, assinaturas ativas e a previsão de fluxo de caixa.
+                Configure seu Token do Asaas em Configurações para sincronizar cobranças e assinaturas.
               </p>
             </div>
           </div>
@@ -578,12 +1127,10 @@ export default function FinancialFlow({
         </div>
       )}
 
-      {/* Faixa de Alertas de Renovação de Assinaturas (Vencendo em <= 30 / 60 dias) */}
+      {/* Faixa de Alertas de Assinaturas Vencendo — Clicar abre Modal de Renovação com IPCA 12m */}
       {snapshot && (
         <div className={`rounded-2xl border p-4 flex flex-col gap-3 ${
-          expiringSoonList.length > 0
-            ? 'bg-amber-50/90 border-amber-300'
-            : 'bg-white border-gray-200'
+          expiringSoonList.length > 0 ? 'bg-amber-50/90 border-amber-300' : 'bg-white border-gray-200'
         }`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -593,34 +1140,32 @@ export default function FinancialFlow({
               <div>
                 <h3 className={`text-xs font-bold ${expiringSoonList.length > 0 ? 'text-amber-950' : 'text-gray-800'}`}>
                   {expiringSoonList.length > 0
-                    ? `${expiringSoonList.length} ${expiringSoonList.length === 1 ? 'assinatura vencendo' : 'assinaturas vencendo'} nos próximos ${renewalWindowDays} dias — revise reajuste e renovação!`
+                    ? `${expiringSoonList.length} ${expiringSoonList.length === 1 ? 'assinatura vencendo' : 'assinaturas vencendo'} nos próximos ${renewalWindowDays} dias — clique para renovar com IPCA!`
                     : `Nenhuma assinatura com término previsto nos próximos ${renewalWindowDays} dias.`}
                 </h3>
                 {snapshot.syncedAt && (
                   <p className="text-[10px] text-gray-500">
-                    Última sincronização com o Asaas ({snapshot.environment === 'production' ? 'Produção' : 'Sandbox'}): {new Date(snapshot.syncedAt).toLocaleString('pt-BR')}
+                    Sincronizado com Asaas ({snapshot.environment === 'production' ? 'Produção' : 'Sandbox'}): {new Date(snapshot.syncedAt).toLocaleString('pt-BR')}
                   </p>
                 )}
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
-              <div className="inline-flex bg-white/80 border border-gray-200 p-0.5 rounded-lg text-[11px] font-bold">
-                <button
-                  type="button"
-                  onClick={() => setRenewalWindowDays(30)}
-                  className={`px-2.5 py-1 rounded-md cursor-pointer ${renewalWindowDays === 30 ? 'bg-gray-900 text-white' : 'text-gray-600 hover:text-gray-900'}`}
-                >
-                  Próx. 30 dias
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRenewalWindowDays(60)}
-                  className={`px-2.5 py-1 rounded-md cursor-pointer ${renewalWindowDays === 60 ? 'bg-gray-900 text-white' : 'text-gray-600 hover:text-gray-900'}`}
-                >
-                  Próx. 60 dias
-                </button>
-              </div>
+            <div className="inline-flex bg-white/80 border border-gray-200 p-0.5 rounded-lg text-[11px] font-bold">
+              <button
+                type="button"
+                onClick={() => setRenewalWindowDays(30)}
+                className={`px-2.5 py-1 rounded-md cursor-pointer ${renewalWindowDays === 30 ? 'bg-gray-900 text-white' : 'text-gray-600 hover:text-gray-900'}`}
+              >
+                Próx. 30 dias
+              </button>
+              <button
+                type="button"
+                onClick={() => setRenewalWindowDays(60)}
+                className={`px-2.5 py-1 rounded-md cursor-pointer ${renewalWindowDays === 60 ? 'bg-gray-900 text-white' : 'text-gray-600 hover:text-gray-900'}`}
+              >
+                Próx. 60 dias
+              </button>
             </div>
           </div>
 
@@ -630,8 +1175,9 @@ export default function FinancialFlow({
                 <button
                   key={sub.id}
                   type="button"
-                  onClick={() => setSelectedCustomerId(sub.customer)}
-                  className="flex items-center justify-between gap-2 bg-white hover:bg-amber-50/40 border border-amber-200 rounded-xl p-3 text-left transition-all cursor-pointer shadow-2xs"
+                  onClick={() => handleOpenRenewalModal(sub)}
+                  className="flex items-center justify-between gap-2 bg-white hover:bg-yellow-50/70 border border-amber-200 hover:border-yellow-500 rounded-xl p-3 text-left transition-all cursor-pointer shadow-2xs"
+                  title="Clique para abrir o assistente de renovação e reajuste IPCA"
                 >
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-gray-950 truncate privacy-client">{sub.customerName}</div>
@@ -644,15 +1190,15 @@ export default function FinancialFlow({
                           ? `Encerrou há ${Math.abs(sub.daysUntilEnd)}d`
                           : sub.daysUntilEnd === 0
                             ? 'Vence hoje'
-                            : `Vence em ${sub.daysUntilEnd} dias`}
+                            : `Vence em ${sub.daysUntilEnd}d`}
                       </span>
                       <span className="text-gray-500">Fim: {formatDateBr(sub.endDateRef)}</span>
                     </div>
                   </div>
                   <div className="text-right shrink-0">
                     <div className="text-xs font-black text-gray-900 privacy-money">{formatCurrency(sub.value)}</div>
-                    <span className="text-[10px] text-amber-700 font-bold inline-flex items-center gap-0.5 mt-0.5">
-                      Detalhes <ChevronRight size={11} />
+                    <span className="text-[10px] text-yellow-700 font-extrabold inline-flex items-center gap-0.5 mt-0.5 bg-yellow-100 px-1.5 py-0.5 rounded">
+                      Renovar <ChevronRight size={11} />
                     </span>
                   </div>
                 </button>
@@ -662,199 +1208,362 @@ export default function FinancialFlow({
         </div>
       )}
 
-      {/* 4 KPI Cards do Mês Selecionado */}
+      {/* 4 KPI Cards DRE do Período (Faturamento Bruto, Custos, Lucro Líquido + %, Recebido/Atrasos) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-xs flex flex-col gap-1.5">
           <div className="flex justify-between items-center text-gray-400">
-            <span className="text-[11px] font-bold uppercase tracking-wider">Previsto ({activeMonthData.shortLabel || formatMonthLabelPT(selectedMonth, true)})</span>
+            <span className="text-[11px] font-bold uppercase tracking-wider">Faturamento Bruto</span>
             <div className="p-1.5 bg-yellow-50 text-yellow-700 rounded-lg border border-yellow-100">
               <TrendingUp size={15} />
             </div>
           </div>
           <span className="text-xl font-black font-title text-gray-950 privacy-money">
-            {formatCurrency(activeMonthData.total)}
+            {formatCurrency(activePeriodData.grossTotal)}
           </span>
-          <span className="text-[10px] text-gray-500 font-semibold">
-            MRR Assinaturas Ativas: <strong className="text-gray-800 privacy-money">{formatCurrency(mrrTotal)}</strong>/mês
+          <span className="text-[10px] text-gray-500 font-semibold privacy-money">
+            MRR Ativo: <strong className="text-gray-800">{formatCurrency(mrrTotal)}</strong>/mês
           </span>
         </div>
 
         <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-xs flex flex-col gap-1.5">
           <div className="flex justify-between items-center text-gray-400">
-            <span className="text-[11px] font-bold uppercase tracking-wider">Já Recebido</span>
+            <span className="text-[11px] font-bold uppercase tracking-wider">Custos / Gastos</span>
+            <div className="p-1.5 bg-red-50 text-red-600 rounded-lg border border-red-100">
+              <TrendingDown size={15} />
+            </div>
+          </div>
+          <span className="text-xl font-black font-title text-red-600 privacy-money">
+            {formatCurrency(activePeriodData.expensesTotal)}
+          </span>
+          <span className="text-[10px] text-gray-500 font-semibold privacy-money">
+            Fixos/Pontuais: <strong>{formatCurrency(activePeriodData.expensesManual)}</strong>
+            {activePeriodData.expensesFreelancers > 0 && ` • Freelas: ${formatCurrency(activePeriodData.expensesFreelancers)}`}
+          </span>
+        </div>
+
+        <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-xs flex flex-col gap-1.5">
+          <div className="flex justify-between items-center text-gray-400">
+            <span className="text-[11px] font-bold uppercase tracking-wider">Faturamento Líquido</span>
+            <div className="p-1.5 bg-emerald-50 text-emerald-700 rounded-lg border border-emerald-100">
+              <Percent size={15} />
+            </div>
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className={`text-xl font-black font-title privacy-money ${activePeriodData.netProfit >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
+              {formatCurrency(activePeriodData.netProfit)}
+            </span>
+            <span className={`text-[11px] font-black px-2 py-0.5 rounded-full border ${
+              activePeriodData.profitMargin >= 50
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                : activePeriodData.profitMargin >= 20
+                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                  : 'bg-red-50 text-red-700 border-red-200'
+            }`}>
+              {activePeriodData.profitMargin.toFixed(1).replace('.', ',')}% lucro
+            </span>
+          </div>
+          <span className="text-[10px] text-gray-500 font-semibold">
+            Margem líquida sobre o bruto do período
+          </span>
+        </div>
+
+        <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-xs flex flex-col gap-1.5">
+          <div className="flex justify-between items-center text-gray-400">
+            <span className="text-[11px] font-bold uppercase tracking-wider">Recebido & Atrasos</span>
             <div className="p-1.5 bg-green-50 text-green-700 rounded-lg border border-green-100">
               <CheckCircle2 size={15} />
             </div>
           </div>
-          <span className="text-xl font-black font-title text-green-700 privacy-money">
-            {formatCurrency(activeMonthData.received)}
-          </span>
-          <div className="flex items-center gap-2 mt-0.5">
-            <div className="flex-grow h-1.5 bg-gray-100 rounded-full overflow-hidden">
-              <div className="h-full bg-green-500 rounded-full transition-all duration-500" style={{ width: `${Math.min(100, receivedPct)}%` }} />
-            </div>
-            <span className="text-[10px] font-bold text-green-700">{receivedPct}%</span>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-xl font-black font-title text-green-700 privacy-money">
+              {formatCurrency(activePeriodData.received)}
+            </span>
+            <span className="text-[11px] font-bold text-green-700">{receivedPct}%</span>
           </div>
-        </div>
-
-        <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-xs flex flex-col gap-1.5">
-          <div className="flex justify-between items-center text-gray-400">
-            <span className="text-[11px] font-bold uppercase tracking-wider">A Receber + Projetado</span>
-            <div className="p-1.5 bg-indigo-50 text-indigo-700 rounded-lg border border-indigo-100">
-              <Clock size={15} />
-            </div>
-          </div>
-          <span className="text-xl font-black font-title text-gray-900 privacy-money">
-            {formatCurrency(activeMonthData.pending + activeMonthData.projected + activeMonthData.extra)}
-          </span>
-          <span className="text-[10px] text-gray-500 font-semibold privacy-money">
-            Emitido: <strong>{formatCurrency(activeMonthData.pending)}</strong> • Projeção: <strong className="text-indigo-700">{formatCurrency(activeMonthData.projected)}</strong>
-          </span>
-        </div>
-
-        <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-xs flex flex-col gap-1.5">
-          <div className="flex justify-between items-center text-gray-400">
-            <span className="text-[11px] font-bold uppercase tracking-wider">Em Atraso (Overdue)</span>
-            <div className={`p-1.5 rounded-lg border ${activeMonthData.overdue > 0 ? 'bg-red-50 text-red-600 border-red-100' : 'bg-gray-50 text-gray-400 border-gray-100'}`}>
-              <AlertTriangle size={15} />
-            </div>
-          </div>
-          <span className={`text-xl font-black font-title privacy-money ${activeMonthData.overdue > 0 ? 'text-red-600' : 'text-gray-400'}`}>
-            {formatCurrency(activeMonthData.overdue)}
-          </span>
-          <span className="text-[10px] text-gray-500 font-semibold">
-            {overdueCountActiveMonth > 0
-              ? `${overdueCountActiveMonth} ${overdueCountActiveMonth === 1 ? 'cobrança vencida' : 'cobranças vencidas'} neste mês`
-              : 'Nenhuma inadimplência neste mês'}
+          <span className="text-[10px] font-semibold text-gray-500 privacy-money">
+            {activePeriodData.overdue > 0 ? (
+              <span className="text-red-600 font-bold">
+                Em atraso: {formatCurrency(activePeriodData.overdue)} ({overdueCountActive})
+              </span>
+            ) : (
+              `A receber/proj.: ${formatCurrency(activePeriodData.pending + activePeriodData.projected + activePeriodData.extra)}`
+            )}
           </span>
         </div>
       </div>
 
-      {/* Gráfico Interativo de Previsibilidade Mês a Mês */}
+      {/* Gráfico de Linhas Mês a Mês (3 meses atrás + 6 ou 12 meses à frente) */}
       <div className="bg-white border border-gray-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
-            <h3 className="font-title text-base font-bold text-gray-900">Previsibilidade de Faturamento Mês a Mês</h3>
+            <h3 className="font-title text-base font-bold text-gray-900">
+              Projeção de Faturamento & Lucro Mês a Mês (3m atrás • +{futureHorizon}m à frente)
+            </h3>
             <p className="text-xs text-gray-500">
-              Clique em qualquer mês para inspecionar os clientes, cobranças e projeções detalhadas abaixo.
+              Considera todas as assinaturas ativas (incluindo renovações presumidas, salvo se removidas) — clique em qualquer mês para filtrar.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold text-gray-600">
-            <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-xs bg-emerald-500"></span> Recebido</span>
-            <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-xs bg-yellow-400"></span> Pendente</span>
-            <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-xs bg-indigo-400"></span> Projeção Assinaturas</span>
-            <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-xs bg-red-500"></span> Em Atraso</span>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold text-gray-600">
+              <span className="flex items-center gap-1.5"><span className="w-3 h-1 rounded-full bg-yellow-500"></span> Bruto</span>
+              <span className="flex items-center gap-1.5"><span className="w-3 h-1 rounded-full bg-emerald-600"></span> Líquido</span>
+              <span className="flex items-center gap-1.5"><span className="w-3 h-1 rounded-full bg-red-500"></span> Custos</span>
+            </div>
 
-            {extraRevenues.length > 0 && (
-              <label className="flex items-center gap-1.5 pl-2 border-l border-gray-200 cursor-pointer text-gray-700">
-                <input
-                  type="checkbox"
-                  checked={includeExtraRevenues}
-                  onChange={(e) => setIncludeExtraRevenues(e.target.checked)}
-                  className="w-3.5 h-3.5 accent-yellow-500 rounded cursor-pointer"
-                />
-                <span>+ Receitas Extras</span>
-              </label>
-            )}
-          </div>
-        </div>
-
-        {/* Barra de Colunas Empilhadas Responsiva */}
-        <div className="grid gap-2 items-end pt-6 pb-2 px-1" style={{ gridTemplateColumns: `repeat(${monthlySeries.length}, minmax(0, 1fr))` }}>
-          {monthlySeries.map(m => {
-            const isSelected = m.monthKey === selectedMonth;
-            const isCurrent = m.monthKey === currentMonthKey;
-            const isHovered = hoveredMonthKey === m.monthKey;
-
-            const totalPct = Math.max(2, (m.total / maxChartTotal) * 100);
-            const hReceived = m.total > 0 ? (m.received / m.total) * totalPct : 0;
-            const hPending = m.total > 0 ? (m.pending / m.total) * totalPct : 0;
-            const hProjected = m.total > 0 ? ((m.projected + m.extra) / m.total) * totalPct : 0;
-            const hOverdue = m.total > 0 ? (m.overdue / m.total) * totalPct : 0;
-
-            return (
-              <button
-                key={m.monthKey}
-                type="button"
-                onClick={() => setSelectedMonth(m.monthKey)}
-                onMouseEnter={() => setHoveredMonthKey(m.monthKey)}
-                onMouseLeave={() => setHoveredMonthKey(null)}
-                className={`flex flex-col items-center gap-1.5 p-1.5 rounded-xl transition-all cursor-pointer group ${
-                  isSelected
-                    ? 'bg-yellow-50/90 ring-2 ring-yellow-400'
-                    : isHovered
-                      ? 'bg-gray-50'
-                      : ''
-                }`}
-                title={`${m.label}: ${formatCurrency(m.total)}`}
-              >
-                <span className={`text-[10px] font-bold truncate max-w-full privacy-money ${
-                  isSelected ? 'text-gray-950' : 'text-gray-500'
-                }`}>
-                  {m.total >= 1000 ? `R$ ${(m.total / 1000).toFixed(1).replace('.', ',')}k` : formatCurrency(m.total)}
-                </span>
-
-                <div className="w-full max-w-[44px] h-40 bg-gray-100/70 rounded-lg flex flex-col justify-end overflow-hidden border border-gray-200/60">
-                  {hOverdue > 0 && (
-                    <div className="w-full bg-red-500 transition-all duration-300" style={{ height: `${hOverdue}%` }} />
-                  )}
-                  {hProjected > 0 && (
-                    <div className="w-full bg-indigo-400 transition-all duration-300" style={{ height: `${hProjected}%` }} />
-                  )}
-                  {hPending > 0 && (
-                    <div className="w-full bg-yellow-400 transition-all duration-300" style={{ height: `${hPending}%` }} />
-                  )}
-                  {hReceived > 0 && (
-                    <div className="w-full bg-emerald-500 transition-all duration-300" style={{ height: `${hReceived}%` }} />
-                  )}
-                </div>
-
-                <div className="flex flex-col items-center">
-                  <span className={`text-[11px] font-bold ${isSelected ? 'text-gray-950' : 'text-gray-600'}`}>
-                    {m.shortLabel}
-                  </span>
-                  {isCurrent && (
-                    <span className="text-[8px] font-black uppercase tracking-wider text-yellow-700 bg-yellow-200/70 px-1.5 rounded-full">
-                      Atual
-                    </span>
-                  )}
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Painel de Detalhamento (Abas: Mês Selecionado vs Assinaturas Ativas) */}
-      <div className="bg-white border border-gray-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-gray-100 pb-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex bg-gray-100 p-1 rounded-xl text-xs font-bold">
+            <div className="inline-flex bg-gray-100 p-0.5 rounded-lg text-[11px] font-bold">
               <button
                 type="button"
-                onClick={() => setActiveSubTab('month')}
-                className={`px-3.5 py-1.5 rounded-lg cursor-pointer transition-all flex items-center gap-1.5 ${
-                  activeSubTab === 'month' ? 'bg-white text-gray-950 shadow-2xs' : 'text-gray-500 hover:text-gray-900'
-                }`}
+                onClick={() => setFutureHorizon(6)}
+                className={`px-2.5 py-1 rounded-md cursor-pointer ${futureHorizon === 6 ? 'bg-white text-gray-950 shadow-2xs' : 'text-gray-500'}`}
               >
-                <Calendar size={13} />
-                <span>Detalhamento de {activeMonthData.label}</span>
+                -3m / +6m
               </button>
               <button
                 type="button"
-                onClick={() => setActiveSubTab('subscriptions')}
-                className={`px-3.5 py-1.5 rounded-lg cursor-pointer transition-all flex items-center gap-1.5 ${
-                  activeSubTab === 'subscriptions' ? 'bg-white text-gray-950 shadow-2xs' : 'text-gray-500 hover:text-gray-900'
-                }`}
+                onClick={() => setFutureHorizon(12)}
+                className={`px-2.5 py-1 rounded-md cursor-pointer ${futureHorizon === 12 ? 'bg-white text-gray-950 shadow-2xs' : 'text-gray-500'}`}
               >
-                <Repeat size={13} />
-                <span>Assinaturas Ativas ({subscriptionsWithAlerts.length})</span>
+                -3m / +12m
               </button>
             </div>
           </div>
+        </div>
 
-          {/* Filtros rápidos */}
+        {/* Tooltip fixo superior no hover */}
+        {hoveredPoint && (
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-gray-950 text-white rounded-xl px-4 py-2.5 text-xs animate-in fade-in-0">
+            <span className="font-bold text-yellow-400">{hoveredPoint.label}</span>
+            <div className="flex flex-wrap items-center gap-4 privacy-money">
+              <span>Bruto: <strong className="text-yellow-300">{formatCurrency(hoveredPoint.grossTotal)}</strong></span>
+              <span>Custos: <strong className="text-red-300">{formatCurrency(hoveredPoint.expensesTotal)}</strong></span>
+              <span>Líquido: <strong className="text-emerald-300">{formatCurrency(hoveredPoint.netProfit)}</strong> ({hoveredPoint.profitMargin.toFixed(1).replace('.', ',')}%)</span>
+            </div>
+          </div>
+        )}
+
+        {/* SVG Line Chart */}
+        <div className="w-full overflow-x-auto">
+          <svg
+            viewBox={`0 0 ${lineChartGeometry.W} ${lineChartGeometry.H}`}
+            className="w-full h-auto min-w-[640px] select-none"
+          >
+            {/* Linhas de grade horizontais */}
+            {lineChartGeometry.yTicks.map((tick, idx) => (
+              <g key={idx}>
+                <line
+                  x1={lineChartGeometry.padL}
+                  y1={tick.y}
+                  x2={lineChartGeometry.W - lineChartGeometry.padR}
+                  y2={tick.y}
+                  stroke="#f1f5f9"
+                  strokeWidth="1"
+                />
+                <text
+                  x={lineChartGeometry.padL - 8}
+                  y={tick.y + 3}
+                  textAnchor="end"
+                  fontSize="10"
+                  fill="#94a3b8"
+                  className="privacy-money"
+                >
+                  {Math.abs(tick.value) >= 1000
+                    ? `R$ ${(tick.value / 1000).toFixed(1).replace('.', ',')}k`
+                    : `R$ ${Math.round(tick.value)}`}
+                </text>
+              </g>
+            ))}
+
+            {/* Destaque vertical do mês atual */}
+            {lineChartGeometry.points.map(p => (
+              p.monthKey === currentMonthKey && (
+                <line
+                  key="cur-line"
+                  x1={p.x}
+                  y1={lineChartGeometry.padT}
+                  x2={p.x}
+                  y2={lineChartGeometry.H - lineChartGeometry.padB}
+                  stroke="#fde68a"
+                  strokeWidth="2"
+                  strokeDasharray="4 4"
+                />
+              )
+            ))}
+
+            {/* Linha de Custos (Vermelho) */}
+            {lineChartGeometry.points.length > 1 && (
+              <polyline
+                points={lineChartGeometry.expensesLine}
+                fill="none"
+                stroke="#ef4444"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeDasharray="5 3"
+              />
+            )}
+
+            {/* Linha de Lucro Líquido (Verde Esmeralda) */}
+            {lineChartGeometry.points.length > 1 && (
+              <polyline
+                points={lineChartGeometry.netLine}
+                fill="none"
+                stroke="#059669"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            )}
+
+            {/* Linha de Faturamento Bruto (Amarelo Ouro) */}
+            {lineChartGeometry.points.length > 1 && (
+              <polyline
+                points={lineChartGeometry.grossLine}
+                fill="none"
+                stroke="#eab308"
+                strokeWidth="3.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            )}
+
+            {/* Pontos interativos + Rótulos do Eixo X */}
+            {lineChartGeometry.points.map(p => {
+              const isSelected = activePeriodMonths.includes(p.monthKey);
+              const isHovered = hoveredMonthKey === p.monthKey;
+              const isCurrent = p.monthKey === currentMonthKey;
+
+              return (
+                <g
+                  key={p.monthKey}
+                  className="cursor-pointer"
+                  onMouseEnter={() => setHoveredMonthKey(p.monthKey)}
+                  onMouseLeave={() => setHoveredMonthKey(null)}
+                  onClick={() => {
+                    setPeriodFilter('select_month');
+                    setSelectedMonth(p.monthKey);
+                  }}
+                >
+                  {/* Área invisível clicável ampla */}
+                  <rect
+                    x={p.x - 28}
+                    y={lineChartGeometry.padT - 10}
+                    width="56"
+                    height={lineChartGeometry.H - lineChartGeometry.padT}
+                    fill="transparent"
+                  />
+
+                  {/* Ponto Custos */}
+                  <circle
+                    cx={p.x}
+                    cy={p.yExpenses}
+                    r={isHovered ? 4.5 : 3}
+                    fill="#ffffff"
+                    stroke="#ef4444"
+                    strokeWidth="2"
+                  />
+
+                  {/* Ponto Líquido */}
+                  <circle
+                    cx={p.x}
+                    cy={p.yNet}
+                    r={isHovered ? 5 : 3.5}
+                    fill="#ffffff"
+                    stroke="#059669"
+                    strokeWidth="2.2"
+                  />
+
+                  {/* Ponto Bruto */}
+                  <circle
+                    cx={p.x}
+                    cy={p.yGross}
+                    r={isSelected || isHovered ? 6 : 4.5}
+                    fill={isSelected ? '#eab308' : '#ffffff'}
+                    stroke="#ca8a04"
+                    strokeWidth="2.5"
+                  />
+
+                  {/* Valor Bruto no topo */}
+                  <text
+                    x={p.x}
+                    y={Math.max(12, p.yGross - 10)}
+                    textAnchor="middle"
+                    fontSize="9.5"
+                    fontWeight="bold"
+                    fill={isSelected ? '#854d0e' : '#475569'}
+                    className="privacy-money"
+                  >
+                    {p.grossTotal >= 1000
+                      ? `${(p.grossTotal / 1000).toFixed(1).replace('.', ',')}k`
+                      : Math.round(p.grossTotal)}
+                  </text>
+
+                  {/* Rótulo do Mês */}
+                  <text
+                    x={p.x}
+                    y={lineChartGeometry.H - 18}
+                    textAnchor="middle"
+                    fontSize="10.5"
+                    fontWeight={isSelected || isCurrent ? 'bold' : '600'}
+                    fill={isSelected ? '#0f172a' : '#64748b'}
+                  >
+                    {p.shortLabel}
+                  </text>
+                  {isCurrent && (
+                    <text
+                      x={p.x}
+                      y={lineChartGeometry.H - 5}
+                      textAnchor="middle"
+                      fontSize="8.5"
+                      fontWeight="bold"
+                      fill="#ca8a04"
+                    >
+                      ATUAL
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+      </div>
+
+      {/* Painel de Detalhamento (Abas: Período | Assinaturas Ativas | Custos & Despesas) */}
+      <div className="bg-white border border-gray-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-gray-100 pb-4">
+          <div className="inline-flex flex-wrap bg-gray-100 p-1 rounded-xl text-xs font-bold">
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('month')}
+              className={`px-3.5 py-1.5 rounded-lg cursor-pointer transition-all flex items-center gap-1.5 ${
+                activeSubTab === 'month' ? 'bg-white text-gray-950 shadow-2xs' : 'text-gray-500 hover:text-gray-900'
+              }`}
+            >
+              <Calendar size={13} />
+              <span>Receitas ({activePeriodData.items.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('subscriptions')}
+              className={`px-3.5 py-1.5 rounded-lg cursor-pointer transition-all flex items-center gap-1.5 ${
+                activeSubTab === 'subscriptions' ? 'bg-white text-gray-950 shadow-2xs' : 'text-gray-500 hover:text-gray-900'
+              }`}
+            >
+              <Repeat size={13} />
+              <span>Assinaturas ({subscriptionsWithAlerts.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('expenses')}
+              className={`px-3.5 py-1.5 rounded-lg cursor-pointer transition-all flex items-center gap-1.5 ${
+                activeSubTab === 'expenses' ? 'bg-white text-gray-950 shadow-2xs' : 'text-gray-500 hover:text-gray-900'
+              }`}
+            >
+              <Receipt size={13} />
+              <span>Custos & Despesas ({expenses.length})</span>
+            </button>
+          </div>
+
           <div className="flex flex-wrap items-center gap-2">
             {activeSubTab === 'month' && (
               <>
@@ -889,11 +1598,21 @@ export default function FinancialFlow({
               </>
             )}
 
-            <div className="relative w-full sm:w-56">
+            {activeSubTab === 'expenses' && (
+              <button
+                type="button"
+                onClick={() => handleOpenExpenseModal(null)}
+                className="px-3 py-1.5 bg-gray-900 hover:bg-black text-white rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <Plus size={13} /> Novo Custo
+              </button>
+            )}
+
+            <div className="relative w-full sm:w-52">
               <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
               <input
                 type="text"
-                placeholder="Buscar cliente ou descrição..."
+                placeholder="Buscar..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="w-full pl-8 pr-7 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-xs focus:outline-none focus:border-gray-900 focus:bg-white"
@@ -911,17 +1630,17 @@ export default function FinancialFlow({
           </div>
         </div>
 
-        {/* Conteúdo da Aba 1: Detalhamento do Mês */}
-        {activeSubTab === 'month' ? (
-          filteredMonthItems.length === 0 ? (
+        {/* ABA 1: Receitas do Período */}
+        {activeSubTab === 'month' && (
+          filteredPeriodItems.length === 0 ? (
             <div className="py-10 text-center text-xs text-gray-400">
               {snapshot
-                ? 'Nenhuma cobrança ou projeção encontrada para os filtros selecionados neste mês.'
+                ? 'Nenhuma cobrança ou projeção encontrada para os filtros selecionados.'
                 : 'Clique em "Sincronizar Asaas" para carregar seu fluxo de caixa.'}
             </div>
           ) : monthViewMode === 'clients' ? (
             <div className="flex flex-col gap-2.5">
-              {groupedMonthClients.map(group => (
+              {groupedPeriodClients.map(group => (
                 <div
                   key={group.customerId || group.customerName}
                   onClick={() => setSelectedCustomerId(group.customerId)}
@@ -946,7 +1665,6 @@ export default function FinancialFlow({
                       {group.overdue > 0 && <span className="text-red-600 font-bold">Atrasado: {formatCurrency(group.overdue)}</span>}
                     </div>
                   </div>
-
                   <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
                     <span className="text-base font-black text-gray-950 privacy-money">{formatCurrency(group.total)}</span>
                     <span className="text-xs font-bold text-gray-400 flex items-center gap-0.5">
@@ -970,7 +1688,7 @@ export default function FinancialFlow({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                  {filteredMonthItems.map(item => {
+                  {filteredPeriodItems.map(item => {
                     const badge = getStatusBadge(item);
                     return (
                       <tr
@@ -1010,8 +1728,10 @@ export default function FinancialFlow({
               </table>
             </div>
           )
-        ) : (
-          /* Conteúdo da Aba 2: Assinaturas Ativas & Renovações */
+        )}
+
+        {/* ABA 2: Assinaturas Ativas & Renovações */}
+        {activeSubTab === 'subscriptions' && (
           subscriptionsWithAlerts.length === 0 ? (
             <div className="py-10 text-center text-xs text-gray-400">
               Nenhuma assinatura ativa encontrada no Asaas.
@@ -1026,6 +1746,7 @@ export default function FinancialFlow({
                     <th className="py-3 px-4">Próx. Vencimento</th>
                     <th className="py-3 px-4">Término / Renovação</th>
                     <th className="py-3 px-4 text-right">Valor</th>
+                    <th className="py-3 px-4 text-center">Ações</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
@@ -1040,10 +1761,23 @@ export default function FinancialFlow({
                         key={sub.id}
                         onClick={() => setSelectedCustomerId(sub.customer)}
                         className={`transition-colors cursor-pointer ${
-                          sub.isExpiringWindow ? 'bg-amber-50/50 hover:bg-amber-50' : 'hover:bg-gray-50/70'
+                          sub.isExcluded
+                            ? 'bg-gray-100/70 text-gray-400 opacity-70'
+                            : sub.isExpiringWindow
+                              ? 'bg-amber-50/50 hover:bg-amber-50'
+                              : 'hover:bg-gray-50/70'
                         }`}
                       >
-                        <td className="py-3 px-4 font-bold text-gray-900 privacy-client">{sub.customerName}</td>
+                        <td className="py-3 px-4 font-bold text-gray-900 privacy-client">
+                          <div className="flex items-center gap-1.5">
+                            <span>{sub.customerName}</span>
+                            {sub.isExcluded && (
+                              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-gray-200 text-gray-600">
+                                Fora da projeção
+                              </span>
+                            )}
+                          </div>
+                        </td>
                         <td className="py-3 px-4">
                           <div className="font-medium text-gray-700 max-w-xs truncate">{sub.description}</div>
                           <span className="text-[10px] text-gray-400 font-semibold">
@@ -1070,12 +1804,39 @@ export default function FinancialFlow({
                             </div>
                           ) : (
                             <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                              Recorrência Contínua (sem fim)
+                              Contínua
                             </span>
                           )}
                         </td>
                         <td className="py-3 px-4 text-right font-black text-gray-950 whitespace-nowrap privacy-money">
                           {formatCurrency(sub.value)}
+                        </td>
+                        <td className="py-3 px-4 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center justify-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenRenewalModal(sub)}
+                              className="px-2.5 py-1 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-md text-[11px] font-bold cursor-pointer inline-flex items-center gap-1"
+                              title="Cadastrar nova rodada de assinatura com reajuste IPCA"
+                            >
+                              <RotateCcw size={11} />
+                              <span>Renovar</span>
+                            </button>
+                            {onToggleExcludeProjectionSub && (
+                              <button
+                                type="button"
+                                onClick={() => onToggleExcludeProjectionSub(sub.id)}
+                                className={`p-1.5 rounded-md border text-xs cursor-pointer ${
+                                  sub.isExcluded
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                                    : 'bg-white border-gray-200 text-gray-500 hover:text-red-600 hover:bg-red-50'
+                                }`}
+                                title={sub.isExcluded ? 'Voltar a incluir esta assinatura na projeção futura' : 'Remover esta assinatura da projeção futura (cliente não vai renovar)'}
+                              >
+                                {sub.isExcluded ? <Eye size={12} /> : <EyeOff size={12} />}
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -1084,9 +1845,475 @@ export default function FinancialFlow({
             </div>
           )
         )}
+
+        {/* ABA 3: Custos & Despesas (Recorrentes e Pontuais + Freelancers) */}
+        {activeSubTab === 'expenses' && (
+          <div className="flex flex-col gap-4">
+            {/* Resumo dos custos no período */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-red-50/50 border border-red-100 rounded-xl px-4 py-3 text-xs">
+              <span className="font-semibold text-gray-700">
+                Total de custos em <strong>{activePeriodLabel}</strong>:
+              </span>
+              <div className="flex flex-wrap items-center gap-3 privacy-money">
+                <span>Manuais: <strong>{formatCurrency(activePeriodData.expensesManual)}</strong></span>
+                {includeFreelancerCosts && (
+                  <span>Freelancers (Prestadores): <strong>{formatCurrency(activePeriodData.expensesFreelancers)}</strong></span>
+                )}
+                <span className="text-sm font-black text-red-700">Total: {formatCurrency(activePeriodData.expensesTotal)}</span>
+              </div>
+            </div>
+
+            {expenses.length === 0 && activePeriodData.expensesFreelancers === 0 ? (
+              <div className="py-10 text-center text-xs text-gray-400 flex flex-col items-center gap-3">
+                <p>Nenhum custo ou despesa cadastrado ainda (ferramentas, freelancers, contabilidade, etc.).</p>
+                <button
+                  type="button"
+                  onClick={() => handleOpenExpenseModal(null)}
+                  className="px-4 py-2 bg-gray-900 hover:bg-black text-white rounded-lg text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <Plus size={14} /> Cadastrar Primeiro Custo
+                </button>
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-gray-150 rounded-xl">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-gray-50 border-b border-gray-200 text-gray-500 font-bold uppercase tracking-wider text-[10px]">
+                      <th className="py-3 px-4">Descrição</th>
+                      <th className="py-3 px-4">Categoria</th>
+                      <th className="py-3 px-4">Recorrência / Vigência</th>
+                      <th className="py-3 px-4 text-right">Valor</th>
+                      <th className="py-3 px-4 text-center">Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {expenses
+                      .filter(exp => {
+                        if (!searchQuery.trim()) return true;
+                        const q = searchQuery.toLowerCase().trim();
+                        return (exp.description || '').toLowerCase().includes(q) || (exp.category || '').toLowerCase().includes(q);
+                      })
+                      .map(exp => {
+                        const activeNow = activePeriodMonths.some(ym => isExpenseActiveInMonth(exp, ym));
+                        const recLabel = exp.recurrence === 'monthly'
+                          ? `Recorrente mensal (desde ${formatMonthLabelPT(exp.startMonth, true)}${exp.endMonth ? ` até ${formatMonthLabelPT(exp.endMonth, true)}` : ''})`
+                          : exp.recurrence === 'period'
+                            ? `Parcelado (${exp.monthsCount} meses a partir de ${formatMonthLabelPT(exp.startMonth, true)})`
+                            : `Pontual (${formatMonthLabelPT(exp.startMonth, true)})`;
+
+                        return (
+                          <tr key={exp.id} className={`hover:bg-gray-50/70 transition-colors ${!activeNow ? 'opacity-55' : ''}`}>
+                            <td className="py-3 px-4 font-bold text-gray-900">
+                              <div className="flex items-center gap-1.5">
+                                <span>{exp.description}</span>
+                                {activeNow && (
+                                  <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200">
+                                    Ativo no período
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 text-gray-600">{exp.category}</td>
+                            <td className="py-3 px-4 text-gray-500 text-[11px]">{recLabel}</td>
+                            <td className="py-3 px-4 text-right font-black text-red-600 whitespace-nowrap privacy-money">
+                              {formatCurrency(exp.amount)}
+                              {exp.recurrence !== 'once' && <span className="text-[10px] font-normal text-gray-400">/mês</span>}
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              <div className="flex items-center justify-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenExpenseModal(exp)}
+                                  className="p-1.5 border border-gray-200 rounded-md text-gray-500 hover:text-gray-900 hover:bg-gray-50 cursor-pointer"
+                                  title="Editar custo"
+                                >
+                                  <Edit3 size={12} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (window.confirm(`Deseja excluir o custo "${exp.description}"?`)) {
+                                      onDeleteExpense && onDeleteExpense(exp.id);
+                                    }
+                                  }}
+                                  className="p-1.5 border border-gray-200 rounded-md text-gray-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                                  title="Excluir custo"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Modal de Detalhes Completos do Cliente / Cobranças / Assinaturas */}
+      {/* MODAL 1: Renovação de Contrato / Assinatura com IPCA 12m */}
+      {renewingSub && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => !isSubmittingRenewal && setRenewingSub(null)}
+        >
+          <div
+            className="bg-white border border-gray-200 rounded-2xl p-6 max-w-xl w-full max-h-[92vh] overflow-y-auto shadow-2xl flex flex-col gap-4 animate-in fade-in-0 zoom-in-95 my-8"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between border-b border-gray-100 pb-3">
+              <div>
+                <h3 className="font-title text-base font-bold text-gray-950 flex items-center gap-2">
+                  <RotateCcw size={16} className="text-yellow-600" />
+                  <span>Renovar Contrato — {renewingSub.customerName}</span>
+                </h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Valor atual: <strong className="text-gray-800">{formatCurrency(renewingSub.value)}</strong> • Término atual: <strong>{formatDateBr(renewingSub.endDateRef)}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isSubmittingRenewal}
+                onClick={() => setRenewingSub(null)}
+                className="text-gray-400 hover:text-gray-900 p-1 rounded-lg hover:bg-gray-100 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmRenewal} className="flex flex-col gap-4 text-xs">
+              {/* Bloco de Cálculo IPCA + % Extra */}
+              <div className="bg-yellow-50/70 border border-yellow-200 rounded-xl p-4 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-gray-900">Reajuste Contratual (IPCA 12m + Adicional)</span>
+                  {ipcaLoading ? (
+                    <span className="text-[10px] font-semibold text-blue-700 flex items-center gap-1">
+                      <RefreshCw size={11} className="animate-spin" /> Consultando BCB...
+                    </span>
+                  ) : ipcaInfo ? (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                      IPCA BCB ref. {ipcaInfo.competencia}: {String(ipcaInfo.value).replace('.', ',')}%
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="flex flex-col gap-1">
+                    <label className="font-semibold text-gray-700" htmlFor="renew-ipca">IPCA 12 meses (%)</label>
+                    <input
+                      id="renew-ipca"
+                      type="text"
+                      inputMode="decimal"
+                      value={renewIpcaPct}
+                      onChange={(e) => {
+                        setRenewCustomValueEdited(false);
+                        setRenewIpcaPct(e.target.value.replace(/[^0-9.,]/g, ''));
+                      }}
+                      className="border border-yellow-300 rounded-lg p-2 bg-white font-mono font-bold text-gray-900 focus:outline-none focus:border-gray-900"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label className="font-semibold text-gray-700" htmlFor="renew-extra">% Extra (ex: +5%)</label>
+                    <input
+                      id="renew-extra"
+                      type="text"
+                      inputMode="decimal"
+                      value={renewExtraPct}
+                      onChange={(e) => {
+                        setRenewCustomValueEdited(false);
+                        setRenewExtraPct(e.target.value.replace(/[^0-9.,]/g, ''));
+                      }}
+                      placeholder="0"
+                      className="border border-yellow-300 rounded-lg p-2 bg-white font-mono font-bold text-gray-900 focus:outline-none focus:border-gray-900"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label className="font-bold text-gray-900" htmlFor="renew-new-val">Novo Valor (R$)</label>
+                    <input
+                      id="renew-new-val"
+                      type="text"
+                      inputMode="decimal"
+                      value={renewNewValue}
+                      onChange={(e) => {
+                        setRenewCustomValueEdited(true);
+                        setRenewNewValue(e.target.value.replace(/[^0-9.,]/g, ''));
+                      }}
+                      className="border border-gray-900 rounded-lg p-2 bg-white font-mono font-black text-gray-950 focus:outline-none"
+                      required
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Datas, Número de Cobranças, Ciclo e Forma */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1">
+                  <label className="font-semibold text-gray-700" htmlFor="renew-first-date">Data da 1ª Fatura da Nova Rodada</label>
+                  <input
+                    id="renew-first-date"
+                    type="date"
+                    value={renewFirstDueDate}
+                    onChange={(e) => setRenewFirstDueDate(e.target.value)}
+                    className="border border-gray-200 rounded-lg p-2 bg-white font-semibold focus:outline-none focus:border-gray-900"
+                    required
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label className="font-semibold text-gray-700" htmlFor="renew-count">Nº de Cobranças (0 = contínua)</label>
+                  <input
+                    id="renew-count"
+                    type="number"
+                    min="0"
+                    max="120"
+                    value={renewPaymentsCount}
+                    onChange={(e) => setRenewPaymentsCount(e.target.value)}
+                    className="border border-gray-200 rounded-lg p-2 bg-white font-bold focus:outline-none focus:border-gray-900"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1">
+                  <label className="font-semibold text-gray-700" htmlFor="renew-cycle">Ciclo de Cobrança</label>
+                  <select
+                    id="renew-cycle"
+                    value={renewCycle}
+                    onChange={(e) => setRenewCycle(e.target.value)}
+                    className="border border-gray-200 rounded-lg p-2 bg-white font-semibold focus:outline-none focus:border-gray-900"
+                  >
+                    {Object.entries(CYCLE_LABELS).map(([k, lbl]) => (
+                      <option key={k} value={k}>{lbl}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label className="font-semibold text-gray-700" htmlFor="renew-billing">Forma de Pagamento</label>
+                  <select
+                    id="renew-billing"
+                    value={renewBillingType}
+                    onChange={(e) => setRenewBillingType(e.target.value)}
+                    className="border border-gray-200 rounded-lg p-2 bg-white font-semibold focus:outline-none focus:border-gray-900"
+                  >
+                    <option value="BOLETO">Boleto Bancário / PIX</option>
+                    <option value="PIX">PIX</option>
+                    <option value="CREDIT_CARD">Cartão de Crédito</option>
+                    <option value="UNDEFINED">Perguntar ao Cliente</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Descrição da 1ª Fatura (com reajuste) vs Demais Faturas (padrão) */}
+              <div className="flex flex-col gap-1">
+                <label className="font-semibold text-gray-700" htmlFor="renew-first-desc">
+                  Descrição da 1ª Fatura (Renovação + Reajuste Aplicado)
+                </label>
+                <textarea
+                  id="renew-first-desc"
+                  rows={3}
+                  value={renewFirstDesc}
+                  onChange={(e) => {
+                    setRenewFirstDescEdited(true);
+                    setRenewFirstDesc(e.target.value);
+                  }}
+                  className="border border-amber-300 bg-amber-50/30 rounded-lg p-2.5 text-xs focus:outline-none focus:border-gray-900"
+                  required
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="font-semibold text-gray-700" htmlFor="renew-std-desc">
+                  Descrição Padrão das Demais Faturas (2ª em diante)
+                </label>
+                <input
+                  id="renew-std-desc"
+                  type="text"
+                  value={renewStandardDesc}
+                  onChange={(e) => setRenewStandardDesc(e.target.value)}
+                  className="border border-gray-200 rounded-lg p-2.5 bg-white text-xs focus:outline-none focus:border-gray-900"
+                  required
+                />
+              </div>
+
+              <div className="bg-gray-50 border border-gray-200 rounded-xl p-3 text-[11px] text-gray-600 leading-relaxed">
+                <strong>Como será criado no Asaas:</strong> a <strong>1ª fatura</strong> ({formatDateBr(renewFirstDueDate)}) é gerada com o texto de renovação e reajuste acima; as demais{' '}
+                <strong>{parseInt(renewPaymentsCount, 10) > 1 ? `${parseInt(renewPaymentsCount, 10) - 1} parcelas` : parseInt(renewPaymentsCount, 10) === 0 ? 'parcelas contínuas' : '0 parcelas'}</strong>{' '}
+                são cadastradas automaticamente como nova assinatura recorrente a partir de{' '}
+                <strong>{formatDateBr(advanceDateByAsaasCycle(renewFirstDueDate, renewCycle, 1))}</strong> com a descrição padrão.
+              </div>
+
+              <div className="flex justify-end gap-2 border-t border-gray-100 pt-3">
+                <button
+                  type="button"
+                  disabled={isSubmittingRenewal}
+                  onClick={() => setRenewingSub(null)}
+                  className="px-4 py-2 border border-gray-200 text-gray-700 hover:bg-gray-50 rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingRenewal}
+                  className="px-4 py-2 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {isSubmittingRenewal ? 'Cadastrando no Asaas...' : 'Confirmar & Criar Nova Rodada no Asaas'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 2: Cadastrar / Editar Custo ou Despesa */}
+      {isExpenseModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setIsExpenseModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-gray-200 rounded-2xl p-6 max-w-md w-full shadow-2xl flex flex-col gap-4 animate-in fade-in-0 zoom-in-95"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <h3 className="font-title text-base font-bold text-gray-900">
+                {editingExpense ? 'Editar Custo / Despesa' : 'Lançar Novo Custo / Despesa'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsExpenseModalOpen(false)}
+                className="text-gray-400 hover:text-gray-900 p-1 rounded-lg hover:bg-gray-100 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitExpense} className="flex flex-col gap-3.5 text-xs">
+              <div className="flex flex-col gap-1">
+                <label className="font-semibold text-gray-700" htmlFor="exp-desc">Descrição</label>
+                <input
+                  id="exp-desc"
+                  type="text"
+                  value={expDesc}
+                  onChange={(e) => setExpDesc(e.target.value)}
+                  placeholder="Ex: Servidor VPS, Adobe CC, Contabilidade, Freelancer..."
+                  className="border border-gray-200 rounded-lg p-2.5 bg-white focus:outline-none focus:border-gray-900"
+                  required
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1">
+                  <label className="font-semibold text-gray-700" htmlFor="exp-cat">Categoria</label>
+                  <select
+                    id="exp-cat"
+                    value={expCategory}
+                    onChange={(e) => setExpCategory(e.target.value)}
+                    className="border border-gray-200 rounded-lg p-2.5 bg-white font-semibold focus:outline-none focus:border-gray-900"
+                  >
+                    {EXPENSE_CATEGORIES.map(c => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-col gap-1">
+                  <label className="font-semibold text-gray-700" htmlFor="exp-val">Valor (R$)</label>
+                  <input
+                    id="exp-val"
+                    type="text"
+                    inputMode="decimal"
+                    value={expAmount}
+                    onChange={(e) => setExpAmount(e.target.value.replace(/[^0-9.,]/g, ''))}
+                    placeholder="Ex: 350,00"
+                    className="border border-gray-200 rounded-lg p-2.5 bg-white font-mono font-bold focus:outline-none focus:border-gray-900"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="font-semibold text-gray-700" htmlFor="exp-rec">Tipo de Recorrência</label>
+                <select
+                  id="exp-rec"
+                  value={expRecurrence}
+                  onChange={(e) => setExpRecurrence(e.target.value)}
+                  className="border border-gray-200 rounded-lg p-2.5 bg-white font-semibold focus:outline-none focus:border-gray-900"
+                >
+                  <option value="monthly">Recorrente Mensal (Contínuo)</option>
+                  <option value="once">Pontual (Apenas 1 mês)</option>
+                  <option value="period">Parcelado / Período (N meses)</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1">
+                  <label className="font-semibold text-gray-700" htmlFor="exp-start">
+                    {expRecurrence === 'once' ? 'Mês do Gasto' : 'Mês de Início'}
+                  </label>
+                  <input
+                    id="exp-start"
+                    type="month"
+                    value={expStartMonth}
+                    onChange={(e) => setExpStartMonth(e.target.value)}
+                    className="border border-gray-200 rounded-lg p-2.5 bg-white font-semibold focus:outline-none focus:border-gray-900"
+                    required
+                  />
+                </div>
+
+                {expRecurrence === 'monthly' && (
+                  <div className="flex flex-col gap-1">
+                    <label className="font-semibold text-gray-700" htmlFor="exp-end">Mês Final (Opcional)</label>
+                    <input
+                      id="exp-end"
+                      type="month"
+                      value={expEndMonth}
+                      onChange={(e) => setExpEndMonth(e.target.value)}
+                      className="border border-gray-200 rounded-lg p-2.5 bg-white font-semibold focus:outline-none focus:border-gray-900"
+                    />
+                  </div>
+                )}
+
+                {expRecurrence === 'period' && (
+                  <div className="flex flex-col gap-1">
+                    <label className="font-semibold text-gray-700" htmlFor="exp-months">Quantidade de Meses</label>
+                    <input
+                      id="exp-months"
+                      type="number"
+                      min="1"
+                      max="60"
+                      value={expMonthsCount}
+                      onChange={(e) => setExpMonthsCount(e.target.value)}
+                      className="border border-gray-200 rounded-lg p-2.5 bg-white font-bold focus:outline-none focus:border-gray-900"
+                      required
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2 border-t border-gray-100 pt-3 mt-1">
+                <button
+                  type="button"
+                  onClick={() => setIsExpenseModalOpen(false)}
+                  className="px-4 py-2 border border-gray-200 text-gray-700 hover:bg-gray-50 rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 bg-gray-900 hover:bg-black text-white rounded-lg text-xs font-bold cursor-pointer"
+                >
+                  {editingExpense ? 'Salvar Custo' : 'Adicionar Custo'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 3: Detalhes Completos do Cliente / Cobranças / Assinaturas */}
       {selectedCustomerDetail && (
         <div
           className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
@@ -1113,7 +2340,6 @@ export default function FinancialFlow({
               </button>
             </div>
 
-            {/* Resumo no horizonte */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
               <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3">
                 <span className="text-[10px] font-bold text-emerald-700 uppercase block">Recebido</span>
@@ -1133,7 +2359,6 @@ export default function FinancialFlow({
               </div>
             </div>
 
-            {/* Assinaturas Ativas do Cliente */}
             {selectedCustomerDetail.subscriptions.length > 0 && (
               <div className="flex flex-col gap-2">
                 <h4 className="text-xs font-bold text-gray-800 uppercase tracking-wider flex items-center gap-1.5">
@@ -1153,33 +2378,36 @@ export default function FinancialFlow({
                         Ciclo: <strong>{CYCLE_LABELS[sub.cycle] || sub.cycle}</strong> • Próx. vencimento: <strong>{formatDateBr(sub.nextDueDate)}</strong>
                       </span>
                       <span className="text-[11px] text-gray-600">
-                        {sub.endDateRef ? (
-                          <>
-                            Término previsto: <strong className={sub.isExpiring30 ? 'text-amber-900' : 'text-gray-900'}>{formatDateBr(sub.endDateRef)}</strong>
-                            {sub.maxPayments ? ` (${sub.generatedPaymentsCount ?? '?'}/${sub.maxPayments} parcelas emitidas)` : ''}
-                            {sub.isExpiring30 && <span className="ml-1.5 font-bold text-amber-800">⚠️ Revisar reajuste e renovação!</span>}
-                          </>
-                        ) : (
-                          'Sem data de encerramento (renovação contínua)'
-                        )}
+                        {sub.endDateRef ? `Término previsto: ${formatDateBr(sub.endDateRef)}` : 'Sem data de encerramento (contínua)'}
                       </span>
                     </div>
-                    <div className="text-right shrink-0">
-                      <div className="text-sm font-black text-gray-950 privacy-money">{formatCurrency(sub.value)}</div>
-                      <span className="text-[10px] text-gray-500">{BILLING_TYPE_LABELS[sub.billingType] || sub.billingType}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <div className="text-right">
+                        <div className="text-sm font-black text-gray-950 privacy-money">{formatCurrency(sub.value)}</div>
+                        <span className="text-[10px] text-gray-500">{BILLING_TYPE_LABELS[sub.billingType] || sub.billingType}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCustomerId(null);
+                          handleOpenRenewalModal(sub);
+                        }}
+                        className="px-2.5 py-1.5 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-lg text-[11px] font-bold cursor-pointer"
+                      >
+                        Renovar
+                      </button>
                     </div>
                   </div>
                 ))}
               </div>
             )}
 
-            {/* Linha do Tempo de Cobranças & Projeções */}
             <div className="flex flex-col gap-2">
               <h4 className="text-xs font-bold text-gray-800 uppercase tracking-wider flex items-center gap-1.5">
                 <CreditCard size={13} className="text-gray-500" />
-                <span>Cobranças & Projeções no Período ({selectedCustomerDetail.items.length})</span>
+                <span>Cobranças & Projeções ({selectedCustomerDetail.items.length})</span>
               </h4>
-              <div className="max-h-64 overflow-y-auto border border-gray-200 rounded-xl divide-y divide-gray-100">
+              <div className="max-h-60 overflow-y-auto border border-gray-200 rounded-xl divide-y divide-gray-100">
                 {selectedCustomerDetail.items.map(item => {
                   const badge = getStatusBadge(item);
                   return (

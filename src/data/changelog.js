@@ -3,6 +3,17 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.8.0',
+    date: '06/12/2026',
+    title: 'Renovação de Assinaturas com IPCA 12m, Gráfico de Linhas e Custos/Lucro',
+    changes: [
+      'Assistente de Renovação ao clicar em assinaturas vencendo: busca automática do IPCA acumulado de 12 meses (Banco Central), suporte a % adicional (ex: IPCA + 5%), 1ª fatura com texto de renovação/reajuste e nova assinatura recorrente com o texto padrão.',
+      'Gráfico de linhas mês a mês (3 meses atrás e +6/+12 meses à frente) comparando Faturamento Bruto, Custos e Lucro Líquido, mantendo na projeção futura todas as assinaturas ativas (mesmo as próximas do vencimento) com opção de excluir manualmente.',
+      'Filtros gerais no topo do Financeiro (Mês Atual, Último Mês, Selecionar Mês e Período Personalizado).',
+      'Gestão de Custos & Despesas (recorrentes mensais, pontuais e parcelados + soma opcional de Freelancers) com cálculo de Faturamento Bruto, Gastos, Faturamento Líquido e % de Lucro salvos na nuvem.'
+    ]
+  },
+  {
     version: '1.7.0',
     date: '06/12/2026',
     title: 'Módulo Financeiro & Fluxo de Caixa (Sincronizado com o Asaas)',

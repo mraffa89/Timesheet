@@ -1249,7 +1249,7 @@ export function advanceDateByAsaasCycle(isoDate, cycle = 'MONTHLY', steps = 1) {
  * - Assinaturas Ativas (com cálculo exato de parcelas restantes e data final para alertas de renovação)
  * - Cobranças emitidas (recebidas, pendentes e vencidas) no intervalo de meses passado + futuro
  */
-export async function fetchAsaasFinancialSnapshot({ monthsPast = 2, monthsFuture = 12 } = {}) {
+export async function fetchAsaasFinancialSnapshot({ monthsPast = 3, monthsFuture = 12 } = {}) {
   const token = (localStorage.getItem('raffa_asaas_token') || '').trim();
   const env = (localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
 
@@ -1411,6 +1411,131 @@ export async function fetchAsaasFinancialSnapshot({ monthsPast = 2, monthsFuture
     customersMap,
     subscriptions: enrichedSubscriptions,
     payments: validPayments
+  };
+}
+
+/**
+ * Busca o IPCA acumulado dos últimos 12 meses vigente (via proxy do servidor -> API oficial do Banco Central SGS 13522)
+ */
+export async function fetchLatestIpca12m() {
+  const res = await fetch('/api/fiscal/ipca-12m', {
+    method: 'GET',
+    headers: { Accept: 'application/json' }
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || 'Não foi possível consultar o IPCA 12 meses no Banco Central.');
+  }
+  return data;
+}
+
+/**
+ * Cadastra uma nova rodada de renovação contratual no Asaas:
+ * - 1ª fatura: criada como cobrança avulsa (POST /payments) com descrição detalhando a renovação e o reajuste aplicado
+ * - Demais cobranças (2ª em diante): criadas como nova assinatura recorrente (POST /subscriptions) com o texto padrão
+ */
+export async function renewAsaasSubscription({
+  customerId,
+  newValue,
+  firstDueDate,
+  totalPayments = 12,
+  cycle = 'MONTHLY',
+  billingType = 'BOLETO',
+  firstInvoiceDescription,
+  standardDescription
+}) {
+  const token = (localStorage.getItem('raffa_asaas_token') || '').trim();
+  const env = (localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
+
+  if (!token) {
+    throw new Error('Chave de API do Asaas não configurada.');
+  }
+  if (!customerId) {
+    throw new Error('Cliente Asaas não identificado.');
+  }
+  const numericValue = Number(parseFloat(newValue).toFixed(2));
+  if (!numericValue || numericValue <= 0) {
+    throw new Error('O novo valor da assinatura deve ser maior que zero.');
+  }
+  if (!firstDueDate) {
+    throw new Error('Informe a data de vencimento da 1ª fatura da nova rodada.');
+  }
+
+  const baseUrl = getAsaasBaseUrl(env);
+  const headers = {
+    'access_token': token,
+    'Content-Type': 'application/json'
+  };
+
+  // 1. Cria a 1ª fatura com a descrição de renovação + reajuste aplicado
+  const firstPayRes = await fetch(`${baseUrl}/payments`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      customer: customerId,
+      billingType: billingType || 'BOLETO',
+      value: numericValue,
+      dueDate: firstDueDate,
+      description: firstInvoiceDescription || standardDescription || 'Renovação Contratual',
+      postalService: false
+    })
+  });
+
+  if (!firstPayRes.ok) {
+    let errMsg = `Erro ${firstPayRes.status}: ${firstPayRes.statusText}`;
+    try {
+      const errData = await firstPayRes.json();
+      if (errData.errors?.length) errMsg = errData.errors.map(e => e.description).join(', ');
+    } catch (_) {}
+    throw new Error(`Erro ao criar a 1ª fatura de renovação no Asaas: ${errMsg}`);
+  }
+
+  const firstPayment = await firstPayRes.json();
+
+  // 2. Cria a assinatura recorrente a partir do 2º ciclo com a descrição padrão
+  let newSubscription = null;
+  const parsedTotal = parseInt(totalPayments, 10);
+  const isContinuous = !parsedTotal || parsedTotal <= 0;
+  const remainingForSub = isContinuous ? null : parsedTotal - 1;
+
+  if (isContinuous || remainingForSub > 0) {
+    const secondDueDate = advanceDateByAsaasCycle(firstDueDate, cycle, 1);
+    const subPayload = {
+      customer: customerId,
+      billingType: billingType || 'BOLETO',
+      value: numericValue,
+      nextDueDate: secondDueDate,
+      cycle: cycle || 'MONTHLY',
+      description: standardDescription || 'Prestação de Serviços Mensal'
+    };
+    if (!isContinuous && remainingForSub > 0) {
+      subPayload.maxPayments = remainingForSub;
+    }
+
+    const subRes = await fetch(`${baseUrl}/subscriptions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(subPayload)
+    });
+
+    if (!subRes.ok) {
+      let errMsg = `Erro ${subRes.status}: ${subRes.statusText}`;
+      try {
+        const errData = await subRes.json();
+        if (errData.errors?.length) errMsg = errData.errors.map(e => e.description).join(', ');
+      } catch (_) {}
+      throw new Error(`1ª fatura criada (${firstPayment.id}), mas houve erro ao criar a assinatura recorrente das demais parcelas: ${errMsg}`);
+    }
+
+    newSubscription = await subRes.json();
+  }
+
+  return {
+    success: true,
+    firstPaymentId: firstPayment.id,
+    firstInvoiceUrl: firstPayment.invoiceUrl || '',
+    subscriptionId: newSubscription?.id || null,
+    nextSubscriptionDueDate: newSubscription?.nextDueDate || null
   };
 }
 

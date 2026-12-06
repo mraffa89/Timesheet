@@ -2,7 +2,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import fs from 'fs'
-import { verifySmtp, sendMail, getFiscalIssRates, updateFiscalIssRates } from './server.js'
+import { verifySmtp, sendMail, getFiscalIssRates, updateFiscalIssRates, fetchLatestIpca12mFromBcb } from './server.js'
 
 const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 const buildDateStr = new Date().toLocaleString('pt-BR', {
@@ -20,6 +20,19 @@ function smtpVitePlugin() {
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         const cleanUrl = (req.url || '').split('?')[0];
+        if (req.method === 'GET' && cleanUrl === '/api/fiscal/ipca-12m') {
+          try {
+            const result = await fetchLatestIpca12mFromBcb();
+            res.setHeader('Content-Type', 'application/json');
+            res.statusCode = 200;
+            res.end(JSON.stringify(result));
+          } catch (err) {
+            res.setHeader('Content-Type', 'application/json');
+            res.statusCode = 502;
+            res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao consultar IPCA 12m' }));
+          }
+          return;
+        }
         if (req.method === 'GET' && cleanUrl === '/api/fiscal/iss-rates') {
           try {
             const result = await getFiscalIssRates(req);

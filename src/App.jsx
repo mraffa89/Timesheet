@@ -176,6 +176,26 @@ function App() {
     } catch (_) {}
     return [];
   });
+  const [financialExpenses, setFinancialExpenses] = useState(() => {
+    try {
+      const saved = localStorage.getItem('raffa_financial_expenses_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (_) {}
+    return [];
+  });
+  const [excludedProjectionSubs, setExcludedProjectionSubs] = useState(() => {
+    try {
+      const saved = localStorage.getItem('raffa_financial_excluded_subs_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (_) {}
+    return [];
+  });
   const [isLoading, setIsLoading] = useState(true);
   const [isOnline, setIsOnline] = useState(false);
   const [asaasToken, setAsaasToken] = useState(localStorage.getItem('raffa_asaas_token') || '');
@@ -468,6 +488,14 @@ function App() {
                 setExtraRevenues(cloudSettings.raffa_extra_revenues_v1);
                 localStorage.setItem('raffa_extra_revenues_v1', JSON.stringify(cloudSettings.raffa_extra_revenues_v1));
               }
+              if (Array.isArray(cloudSettings.raffa_financial_expenses_v1)) {
+                setFinancialExpenses(cloudSettings.raffa_financial_expenses_v1);
+                localStorage.setItem('raffa_financial_expenses_v1', JSON.stringify(cloudSettings.raffa_financial_expenses_v1));
+              }
+              if (Array.isArray(cloudSettings.raffa_financial_excluded_subs_v1)) {
+                setExcludedProjectionSubs(cloudSettings.raffa_financial_excluded_subs_v1);
+                localStorage.setItem('raffa_financial_excluded_subs_v1', JSON.stringify(cloudSettings.raffa_financial_excluded_subs_v1));
+              }
 
               // 2. Migração automática: envia para o Supabase chaves que já existiam localmente e ainda não estão na nuvem
               const backfill = {};
@@ -479,7 +507,9 @@ function App() {
                       key === 'raffa_company_info' ||
                       key === 'raffa_service_categories_v1' ||
                       key === 'raffa_planyway_board_map_v1' ||
-                      key === 'raffa_extra_revenues_v1'
+                      key === 'raffa_extra_revenues_v1' ||
+                      key === 'raffa_financial_expenses_v1' ||
+                      key === 'raffa_financial_excluded_subs_v1'
                     ) {
                       try {
                         backfill[key] = JSON.parse(localVal);
@@ -555,6 +585,40 @@ function App() {
 
   const handleDeleteExtraRevenue = (revId) => {
     saveExtraRevenues(extraRevenues.filter(r => r.id !== revId));
+  };
+
+  const saveFinancialExpenses = (nextExpenses) => {
+    setFinancialExpenses(nextExpenses);
+    localStorage.setItem('raffa_financial_expenses_v1', JSON.stringify(nextExpenses));
+    syncSettingsToCloud({ raffa_financial_expenses_v1: nextExpenses });
+  };
+
+  const handleAddFinancialExpense = (expData) => {
+    const newExp = {
+      ...expData,
+      id: `exp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: new Date().toISOString()
+    };
+    saveFinancialExpenses([newExp, ...financialExpenses]);
+  };
+
+  const handleUpdateFinancialExpense = (updatedExp) => {
+    saveFinancialExpenses(financialExpenses.map(e => e.id === updatedExp.id ? updatedExp : e));
+  };
+
+  const handleDeleteFinancialExpense = (expId) => {
+    saveFinancialExpenses(financialExpenses.filter(e => e.id !== expId));
+  };
+
+  const handleToggleExcludeProjectionSub = (subId) => {
+    if (!subId) return;
+    const exists = excludedProjectionSubs.includes(subId);
+    const next = exists
+      ? excludedProjectionSubs.filter(id => id !== subId)
+      : [...excludedProjectionSubs, subId];
+    setExcludedProjectionSubs(next);
+    localStorage.setItem('raffa_financial_excluded_subs_v1', JSON.stringify(next));
+    syncSettingsToCloud({ raffa_financial_excluded_subs_v1: next });
   };
 
   const loadLocalStorageFallback = () => {
@@ -1726,6 +1790,14 @@ function App() {
             <FinancialFlow
               clients={clients}
               extraRevenues={extraRevenues}
+              expenses={financialExpenses}
+              onAddExpense={handleAddFinancialExpense}
+              onUpdateExpense={handleUpdateFinancialExpense}
+              onDeleteExpense={handleDeleteFinancialExpense}
+              excludedProjectionSubs={excludedProjectionSubs}
+              onToggleExcludeProjectionSub={handleToggleExcludeProjectionSub}
+              freelancers={freelancers}
+              freelancerTasks={freelancerTasks}
               onNavigateToTab={(tab) => setActiveTab(tab)}
               onRenewalAlertCountChange={setRenewalAlertCount}
             />

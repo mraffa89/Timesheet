@@ -544,6 +544,36 @@ export async function updateFiscalIssRates(req, payload = {}) {
   };
 }
 
+export async function fetchLatestIpca12mFromBcb() {
+  const res = await fetch('https://api.bcb.gov.br/dados/serie/bcdata.sgs.13522/dados/ultimos/6?formato=json', {
+    method: 'GET',
+    headers: { Accept: 'application/json' }
+  });
+  if (!res.ok) {
+    throw new Error(`Falha ao consultar API do Banco Central (HTTP ${res.status})`);
+  }
+  const list = await res.json();
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new Error('Nenhum dado de IPCA 12m retornado pelo Banco Central.');
+  }
+  const latest = list[list.length - 1];
+  const value = parseFloat(String(latest.valor || '0').replace(',', '.'));
+  const dateParts = String(latest.data || '').split('/');
+  const competencia = dateParts.length === 3 ? `${dateParts[1]}/${dateParts[2]}` : latest.data;
+
+  return {
+    success: true,
+    value: Number.isFinite(value) ? value : 0,
+    date: latest.data,
+    competencia,
+    source: 'Banco Central do Brasil (SGS 13522 - IPCA 12 meses)',
+    history: list.map(item => ({
+      date: item.data,
+      value: parseFloat(String(item.valor || '0').replace(',', '.')) || 0
+    }))
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   setCors(res);
 
@@ -558,6 +588,18 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && cleanUrl === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', service: 'smtp-and-evolution-server' }));
+    return;
+  }
+
+  if (req.method === 'GET' && cleanUrl === '/api/fiscal/ipca-12m') {
+    try {
+      const result = await fetchLatestIpca12mFromBcb();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } catch (err) {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao consultar IPCA no Banco Central.' }));
+    }
     return;
   }
 
