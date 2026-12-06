@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.9.1',
+    date: '06/12/2026',
+    title: 'Cruzamento Unificado Dashboard ↔ Financeiro e Filtro no Popup de Cliente',
+    changes: [
+      'Unificação automática de Receitas Extras com clientes do Asaas (por ID, CNPJ ou nome): receitas extras como assessoria comercial agora aparecem dentro da mesma linha e popup do cliente no Financeiro.',
+      'Integração automática de Contratos Fixos fora do Asaas (ex: Fee Fixo mensal da Blue Smoke) no Financeiro e proteção contra duplicidade no Dashboard quando houver receita recorrente mensal de mesmo valor.',
+      'Popup de detalhes do cliente no Financeiro agora abre respeitando rigorosamente o período filtrado no topo (com botão opcional para alternar para o Histórico Completo).'
+    ]
+  },
+  {
     version: '1.9.0',
     date: '06/12/2026',
     title: 'Alertas WhatsApp (Atrasos & Régua Renovação), Histórico Anual Asaas e Melhorias no Financeiro',

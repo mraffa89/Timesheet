@@ -165,11 +165,55 @@ function isExpenseActiveInMonth(exp, targetYm) {
   return true;
 }
 
+function normalizeTextKey(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanDocDigits(str) {
+  return String(str || '').replace(/\D/g, '');
+}
+
+function resolveAsaasCustomerId(localClient, customersMap) {
+  if (!localClient || !customersMap) return null;
+  if (localClient.asaasId && customersMap[localClient.asaasId]) {
+    return localClient.asaasId;
+  }
+  const entries = Object.values(customersMap);
+  const localDoc = cleanDocDigits(localClient.cnpj);
+  if (localDoc.length >= 11) {
+    const byDoc = entries.find(c => cleanDocDigits(c.cpfCnpj) === localDoc);
+    if (byDoc?.id) return byDoc.id;
+  }
+  const localName = normalizeTextKey(localClient.name);
+  if (localName.length >= 4) {
+    const exact = entries.find(c => normalizeTextKey(c.name) === localName);
+    if (exact?.id) return exact.id;
+    const partial = entries.find(c => {
+      const cn = normalizeTextKey(c.name);
+      return cn.length >= 6 && (cn.includes(localName) || localName.includes(cn));
+    });
+    if (partial?.id) return partial.id;
+  }
+  return null;
+}
+
 function getStatusBadge(item) {
   if (item.source === 'projection') {
     return {
       label: item.assumedRenewal ? 'Projeção (Renovação)' : 'Projeção Assinatura',
       className: 'bg-indigo-50 text-indigo-700 border-indigo-200'
+    };
+  }
+  if (item.subSource === 'local_fixed') {
+    return {
+      label: 'Fixo (Fora Asaas)',
+      className: 'bg-teal-50 text-teal-800 border-teal-200'
     };
   }
   if (item.source === 'extra_revenue') {
@@ -289,6 +333,7 @@ export default function FinancialFlow({
 
   // Modal de detalhes de cliente
   const [selectedCustomerId, setSelectedCustomerId] = useState(null);
+  const [customerModalScope, setCustomerModalScope] = useState('period'); // 'period' | 'all'
 
   // Modal de Renovação de Assinatura (com IPCA 12m automático)
   const [renewingSub, setRenewingSub] = useState(null);
@@ -575,7 +620,14 @@ export default function FinancialFlow({
       }
     });
 
-    // 3. Receitas Extras locais
+    // 3. Receitas Extras locais (unificadas ao cliente Asaas quando houver correspondência por ID/CNPJ/Nome)
+    const customersMap = snapshot?.customersMap || {};
+    const localClientToAsaasMap = new Map();
+    (clients || []).forEach(c => {
+      const matchedId = resolveAsaasCustomerId(c, customersMap);
+      if (matchedId) localClientToAsaasMap.set(c.id, matchedId);
+    });
+
     if (includeExtraRevenues && Array.isArray(extraRevenues)) {
       allComputedMonthKeys.forEach(ym => {
         extraRevenues.forEach(rev => {
@@ -583,12 +635,14 @@ export default function FinancialFlow({
           const val = parseFloat(rev.amount) || 0;
           if (val <= 0) return;
           const localClient = clients.find(c => c.id === rev.clientId);
+          const matchedAsaasId = localClient ? localClientToAsaasMap.get(localClient.id) : null;
+          const asaasCust = matchedAsaasId ? customersMap[matchedAsaasId] : null;
           map[ym].extra += val;
           map[ym].items.push({
             id: `extra-${rev.id}-${ym}`,
-            customer: `local-${rev.clientId}`,
-            customerName: localClient?.name || 'Cliente Local',
-            customerCnpj: localClient?.cnpj || '',
+            customer: matchedAsaasId || `local-${rev.clientId}`,
+            customerName: asaasCust?.name || localClient?.name || 'Cliente Local',
+            customerCnpj: asaasCust?.cpfCnpj || localClient?.cnpj || '',
             subscription: null,
             value: val,
             billingType: 'UNDEFINED',
@@ -598,6 +652,49 @@ export default function FinancialFlow({
             invoiceUrl: '',
             monthKey: ym,
             source: 'extra_revenue'
+          });
+        });
+      });
+    }
+
+    // 3b. Contratos Fixos Locais (clientes ativos com Fee Fixo que NÃO estão no Asaas, ex: Blue Smoke)
+    if (includeExtraRevenues && Array.isArray(clients)) {
+      const offAsaasFixedClients = clients.filter(c => {
+        if (c.isActive === false) return false;
+        if (c.contractType !== 'fixed' && c.contractType !== 'hybrid') return false;
+        const fee = parseFloat(c.fixedFee) || 0;
+        if (fee <= 0) return false;
+        return !localClientToAsaasMap.has(c.id);
+      });
+
+      allComputedMonthKeys.forEach(ym => {
+        offAsaasFixedClients.forEach(localClient => {
+          const fee = parseFloat(localClient.fixedFee) || 0;
+          // Evita duplicidade caso o usuário já tenha lançado uma receita recorrente mensal de mesmo valor
+          const hasMatchingRecurringExtra = (extraRevenues || []).some(rev =>
+            rev.clientId === localClient.id &&
+            rev.recurrence === 'monthly' &&
+            isRevenueActiveInMonth(rev, ym) &&
+            Math.abs((parseFloat(rev.amount) || 0) - fee) < 0.01
+          );
+          if (hasMatchingRecurringExtra) return;
+
+          map[ym].extra += fee;
+          map[ym].items.push({
+            id: `local-fixed-${localClient.id}-${ym}`,
+            customer: `local-${localClient.id}`,
+            customerName: localClient.name || 'Cliente Local',
+            customerCnpj: localClient.cnpj || '',
+            subscription: null,
+            value: fee,
+            billingType: 'UNDEFINED',
+            status: 'EXTRA',
+            dueDate: `${ym}-10`,
+            description: 'Fee Fixo Mensal (Contrato fora do Asaas)',
+            invoiceUrl: '',
+            monthKey: ym,
+            source: 'extra_revenue',
+            subSource: 'local_fixed'
           });
         });
       });
@@ -775,17 +872,25 @@ export default function FinancialFlow({
     return Array.from(map.values()).sort((a, b) => b.total - a.total);
   }, [filteredPeriodItems]);
 
-  // Modal de detalhes do cliente
+  // Modal de detalhes do cliente (respeita o período filtrado por padrão, com opção de ver histórico completo)
+  useEffect(() => {
+    if (selectedCustomerId) {
+      setCustomerModalScope('period');
+    }
+  }, [selectedCustomerId]);
+
   const selectedCustomerDetail = useMemo(() => {
     if (!selectedCustomerId) return null;
     const customerObj = snapshot?.customersMap?.[selectedCustomerId] || null;
     const customerSubs = subscriptionsWithAlerts.filter(s => s.customer === selectedCustomerId);
-    const customerItems = allFlowItems
+    const sourcePool = customerModalScope === 'period' ? (activePeriodData.items || []) : allFlowItems;
+    const customerItems = sourcePool
       .filter(i => i.customer === selectedCustomerId)
       .sort((a, b) => (a.dueDate || '').localeCompare(b.dueDate || ''));
 
-    const name = customerObj?.name || customerSubs[0]?.customerName || customerItems[0]?.customerName || 'Cliente';
-    const cnpj = customerObj?.cpfCnpj || customerSubs[0]?.customerCnpj || customerItems[0]?.customerCnpj || '';
+    const anyFallbackItem = customerItems[0] || allFlowItems.find(i => i.customer === selectedCustomerId);
+    const name = customerObj?.name || customerSubs[0]?.customerName || anyFallbackItem?.customerName || 'Cliente';
+    const cnpj = customerObj?.cpfCnpj || customerSubs[0]?.customerCnpj || anyFallbackItem?.customerCnpj || '';
     const email = customerObj?.email || '';
 
     const totals = customerItems.reduce((acc, item) => {
@@ -798,7 +903,7 @@ export default function FinancialFlow({
     }, { total: 0, received: 0, pending: 0, overdue: 0, projected: 0 });
 
     return { customerId: selectedCustomerId, name, cnpj, email, subscriptions: customerSubs, items: customerItems, totals };
-  }, [selectedCustomerId, snapshot, subscriptionsWithAlerts, allFlowItems]);
+  }, [selectedCustomerId, customerModalScope, snapshot, subscriptionsWithAlerts, activePeriodData.items, allFlowItems]);
 
   // Abrir Modal de Renovação de Assinatura + buscar IPCA 12m do Banco Central
   const handleOpenRenewalModal = async (sub) => {
@@ -2838,13 +2943,35 @@ export default function FinancialFlow({
             className="bg-white border border-gray-200 rounded-2xl p-6 max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-2xl flex flex-col gap-5 animate-in fade-in-0 zoom-in-95 my-8"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-start justify-between border-b border-gray-100 pb-3">
+            <div className="flex items-start justify-between border-b border-gray-100 pb-3 gap-3">
               <div>
                 <h3 className="font-title text-base font-bold text-gray-950 privacy-client">{selectedCustomerDetail.name}</h3>
                 <p className="text-xs text-gray-500 mt-0.5 privacy-client">
                   {selectedCustomerDetail.cnpj ? `CNPJ/CPF: ${formatCpfCnpj(selectedCustomerDetail.cnpj)}` : ''}
                   {selectedCustomerDetail.email ? ` • ${selectedCustomerDetail.email}` : ''}
                 </p>
+                <div className="flex items-center gap-2 mt-2 flex-wrap">
+                  <div className="flex items-center bg-gray-100 p-0.5 rounded-lg text-[11px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setCustomerModalScope('period')}
+                      className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+                        customerModalScope === 'period' ? 'bg-white text-gray-950 shadow-xs' : 'text-gray-500 hover:text-gray-800'
+                      }`}
+                    >
+                      Período Filtrado ({activePeriodLabel})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCustomerModalScope('all')}
+                      className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+                        customerModalScope === 'all' ? 'bg-white text-gray-950 shadow-xs' : 'text-gray-500 hover:text-gray-800'
+                      }`}
+                    >
+                      Histórico Completo
+                    </button>
+                  </div>
+                </div>
               </div>
               <button
                 type="button"
@@ -2865,7 +2992,7 @@ export default function FinancialFlow({
                 <strong className="text-sm font-black text-amber-950 privacy-money">{formatCurrency(selectedCustomerDetail.totals.pending)}</strong>
               </div>
               <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3">
-                <span className="text-[10px] font-bold text-indigo-700 uppercase block">Projetado</span>
+                <span className="text-[10px] font-bold text-indigo-700 uppercase block">Projetado / Extras</span>
                 <strong className="text-sm font-black text-indigo-950 privacy-money">{formatCurrency(selectedCustomerDetail.totals.projected)}</strong>
               </div>
               <div className="bg-red-50/70 border border-red-200 rounded-xl p-3">

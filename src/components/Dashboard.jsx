@@ -418,10 +418,23 @@ export default function Dashboard({
         variableBillingForClient = billable * hourlyRate;
       }
 
-      const billingForClient = fixedBillingForClient + variableBillingForClient + extraRevenueForClient;
+      // Evita duplicidade caso uma receita recorrente mensal tenha o mesmo valor do Fee Fixo do cliente
+      let effectiveExtraRevenueForClient = 0;
+      const processedExtraItems = (extraRevInfo.items || []).map(item => {
+        const isDuplicateOfFixedFee =
+          fixedBillingForClient > 0 &&
+          item.recurrence === 'monthly' &&
+          Math.abs((parseFloat(item.amount) || 0) - fixedBillingForClient) < 0.01;
+        if (!isDuplicateOfFixedFee) {
+          effectiveExtraRevenueForClient += parseFloat(item.amount) || 0;
+        }
+        return { ...item, isDuplicateOfFixedFee };
+      });
+
+      const billingForClient = fixedBillingForClient + variableBillingForClient + effectiveExtraRevenueForClient;
       totalFixedBilling += fixedBillingForClient;
       totalVariableBilling += variableBillingForClient;
-      totalExtraRevenues += extraRevenueForClient;
+      totalExtraRevenues += effectiveExtraRevenueForClient;
 
       // Cálculo de Rentabilidade
       let effectiveRate = 0;
@@ -469,8 +482,8 @@ export default function Dashboard({
         billing: billingForClient,
         fixedBilling: fixedBillingForClient,
         variableBilling: variableBillingForClient,
-        extraRevenue: extraRevenueForClient,
-        extraRevenueItems: extraRevInfo.items,
+        extraRevenue: effectiveExtraRevenueForClient,
+        extraRevenueItems: processedExtraItems,
         effectiveRate,
         status: profitStatus,
         statusLabel,
@@ -1422,10 +1435,18 @@ export default function Dashboard({
                               <div className="mt-1 pt-1 border-t border-gray-200/70 flex flex-col gap-0.5">
                                 {c.extraRevenueItems.map(item => (
                                   <p key={item.id} className="text-[11px] flex items-center justify-between gap-2">
-                                    <span className="truncate text-emerald-800 font-semibold" title={`${item.description} (${item.category})`}>
-                                      + {item.description} <span className="text-[9px] text-emerald-600 font-normal">({item.installmentLabel})</span>
+                                    <span
+                                      className={`truncate font-semibold ${item.isDuplicateOfFixedFee ? 'text-gray-400 line-through' : 'text-emerald-800'}`}
+                                      title={`${item.description} (${item.category})${item.isDuplicateOfFixedFee ? ' — Mesmo valor do Fee Fixo Mensal (não somado em dobro)' : ''}`}
+                                    >
+                                      + {item.description}{' '}
+                                      <span className={`text-[9px] font-normal ${item.isDuplicateOfFixedFee ? 'text-amber-600 no-underline inline-block' : 'text-emerald-600'}`}>
+                                        ({item.isDuplicateOfFixedFee ? 'Já incluso no Fee Fixo' : item.installmentLabel})
+                                      </span>
                                     </span>
-                                    <strong className="text-emerald-700 shrink-0 privacy-money">{formatCurrency(item.amount)}</strong>
+                                    <strong className={`shrink-0 privacy-money ${item.isDuplicateOfFixedFee ? 'text-gray-400 line-through' : 'text-emerald-700'}`}>
+                                      {formatCurrency(item.amount)}
+                                    </strong>
                                   </p>
                                 ))}
                               </div>
