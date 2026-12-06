@@ -27,6 +27,7 @@ import ClientModal from './ClientModal';
 import PrivacyToggle from './PrivacyToggle';
 
 const EXTRA_REVENUE_CATEGORIES = [
+  'Fixo Recorrente (Fora do Asaas)',
   'Assessoria / Consultoria',
   'Dividendos / Participação',
   'Projeto Fechado',
@@ -44,9 +45,20 @@ function getMonthDiff(startYm, targetYm) {
 
 function getRevenueMatchForMonth(rev, targetYm) {
   if (!rev?.startMonth || !targetYm) return null;
-  const monthsCount = Math.max(1, parseInt(rev.monthsCount, 10) || 1);
   const diff = getMonthDiff(rev.startMonth, targetYm);
-  if (diff < 0 || diff >= monthsCount) return null;
+  if (diff < 0) return null;
+
+  if (rev.recurrence === 'monthly') {
+    if (rev.endMonth && targetYm > rev.endMonth) return null;
+    return {
+      installmentIndex: diff + 1,
+      monthsCount: null,
+      label: 'Recorrente Mensal'
+    };
+  }
+
+  const monthsCount = Math.max(1, parseInt(rev.monthsCount, 10) || 1);
+  if (diff >= monthsCount) return null;
   return {
     installmentIndex: diff + 1,
     monthsCount,
@@ -112,6 +124,8 @@ export default function Dashboard({
     const today = new Date();
     return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
   });
+  const [revRecurrence, setRevRecurrence] = useState('once'); // 'monthly' | 'once' | 'period'
+  const [revEndMonth, setRevEndMonth] = useState('');
   const [revMonthsCount, setRevMonthsCount] = useState('1');
 
   const sortedClientsForSelect = useMemo(() => (
@@ -523,7 +537,9 @@ export default function Dashboard({
     setRevCategory(EXTRA_REVENUE_CATEGORIES[0]);
     setRevAmount('');
     setRevStartMonth(activeMonthKey || new Date().toISOString().slice(0, 7));
-    setRevMonthsCount('1');
+    setRevRecurrence('monthly');
+    setRevEndMonth('');
+    setRevMonthsCount('3');
     setIsExtraRevenueModalOpen(true);
   };
 
@@ -534,13 +550,15 @@ export default function Dashboard({
     setRevCategory(rev.category || EXTRA_REVENUE_CATEGORIES[0]);
     setRevAmount(rev.amount ? String(rev.amount).replace('.', ',') : '');
     setRevStartMonth(rev.startMonth || activeMonthKey || new Date().toISOString().slice(0, 7));
+    const inferredRec = rev.recurrence || ((parseInt(rev.monthsCount, 10) || 1) > 1 ? 'period' : 'once');
+    setRevRecurrence(inferredRec);
+    setRevEndMonth(rev.endMonth || '');
     setRevMonthsCount(String(rev.monthsCount || 1));
   };
 
   const handleSubmitExtraRevenue = (e) => {
     e.preventDefault();
     const parsedAmount = parseFloat(String(revAmount || '').replace(/\./g, '').replace(',', '.'));
-    // Caso o usuário tenha digitado formato americano ex: "1500.50", tenta parse direto se não tiver vírgula
     const rawStr = String(revAmount || '').trim();
     const finalAmount = rawStr.includes(',')
       ? parsedAmount
@@ -563,13 +581,17 @@ export default function Dashboard({
       return;
     }
 
-    const monthsNum = Math.max(1, Math.min(60, parseInt(revMonthsCount, 10) || 1));
+    const monthsNum = revRecurrence === 'period'
+      ? Math.max(1, Math.min(60, parseInt(revMonthsCount, 10) || 1))
+      : 1;
     const payload = {
       clientId: revClientId,
       description: revDescription.trim(),
       category: revCategory,
       amount: Number(finalAmount.toFixed(2)),
+      recurrence: revRecurrence,
       startMonth: revStartMonth,
+      endMonth: revRecurrence === 'monthly' ? (revEndMonth || '') : '',
       monthsCount: monthsNum
     };
 
@@ -582,7 +604,8 @@ export default function Dashboard({
     setEditingRevenue(null);
     setRevDescription('');
     setRevAmount('');
-    setRevMonthsCount('1');
+    setRevEndMonth('');
+    setRevMonthsCount('3');
   };
 
   const visibleModalRevenues = useMemo(() => {
@@ -1572,7 +1595,7 @@ export default function Dashboard({
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="flex flex-col gap-1">
                   <label className="font-semibold text-gray-700" htmlFor="rev-amount">Valor Mensal / Único (R$)</label>
                   <input
@@ -1581,14 +1604,32 @@ export default function Dashboard({
                     inputMode="decimal"
                     value={revAmount}
                     onChange={(e) => setRevAmount(e.target.value.replace(/[^0-9.,]/g, ''))}
-                    placeholder="Ex: 2500,00"
+                    placeholder="Ex: 3500,00"
                     className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-mono font-bold focus:outline-none focus:border-gray-900"
                     required
                   />
                 </div>
 
                 <div className="flex flex-col gap-1">
-                  <label className="font-semibold text-gray-700" htmlFor="rev-start">Mês de Início</label>
+                  <label className="font-semibold text-gray-700" htmlFor="rev-recurrence">Recorrência</label>
+                  <select
+                    id="rev-recurrence"
+                    value={revRecurrence}
+                    onChange={(e) => setRevRecurrence(e.target.value)}
+                    className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-semibold focus:outline-none focus:border-gray-900"
+                  >
+                    <option value="monthly">Recorrente Mensal (Contínuo / Sem fim)</option>
+                    <option value="once">Pontual (Apenas 1 mês)</option>
+                    <option value="period">Período Fixo (N meses)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1">
+                  <label className="font-semibold text-gray-700" htmlFor="rev-start">
+                    {revRecurrence === 'once' ? 'Mês de Competência' : 'Mês de Início'}
+                  </label>
                   <input
                     id="rev-start"
                     type="month"
@@ -1599,25 +1640,45 @@ export default function Dashboard({
                   />
                 </div>
 
-                <div className="flex flex-col gap-1">
-                  <label className="font-semibold text-gray-700" htmlFor="rev-months">Duração (Meses)</label>
-                  <input
-                    id="rev-months"
-                    type="number"
-                    min="1"
-                    max="60"
-                    value={revMonthsCount}
-                    onChange={(e) => setRevMonthsCount(e.target.value)}
-                    className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-bold text-center focus:outline-none focus:border-gray-900"
-                    required
-                  />
-                </div>
+                {revRecurrence === 'monthly' && (
+                  <div className="flex flex-col gap-1">
+                    <label className="font-semibold text-gray-700" htmlFor="rev-end">Mês Final (Opcional — deixe vazio para contínuo)</label>
+                    <input
+                      id="rev-end"
+                      type="month"
+                      value={revEndMonth}
+                      onChange={(e) => setRevEndMonth(e.target.value)}
+                      className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-semibold focus:outline-none focus:border-gray-900"
+                    />
+                  </div>
+                )}
+
+                {revRecurrence === 'period' && (
+                  <div className="flex flex-col gap-1">
+                    <label className="font-semibold text-gray-700" htmlFor="rev-months">Duração (Meses)</label>
+                    <input
+                      id="rev-months"
+                      type="number"
+                      min="1"
+                      max="60"
+                      value={revMonthsCount}
+                      onChange={(e) => setRevMonthsCount(e.target.value)}
+                      className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-bold text-center focus:outline-none focus:border-gray-900"
+                      required
+                    />
+                  </div>
+                )}
               </div>
 
               {revStartMonth && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <span className="text-[11px] text-gray-500">
-                    {(parseInt(revMonthsCount, 10) || 1) > 1 ? (
+                    {revRecurrence === 'monthly' ? (
+                      <>
+                        Receita fixa mensal a partir de <strong>{formatYmShortPT(revStartMonth)}</strong>
+                        {revEndMonth ? <> até <strong>{formatYmShortPT(revEndMonth)}</strong></> : ' (contínuo, sem data de fim)'}.
+                      </>
+                    ) : revRecurrence === 'period' && (parseInt(revMonthsCount, 10) || 1) > 1 ? (
                       <>
                         Vigência automática: <strong>{formatYmShortPT(revStartMonth)}</strong> até{' '}
                         <strong>{formatYmShortPT(addMonthsToYm(revStartMonth, (parseInt(revMonthsCount, 10) || 1) - 1))}</strong>{' '}
@@ -1631,7 +1692,7 @@ export default function Dashboard({
                     type="submit"
                     className="px-4 py-2 bg-yellow-400 hover:bg-yellow-500 text-gray-950 font-bold rounded-lg text-xs cursor-pointer shadow-2xs"
                   >
-                    {editingRevenue ? 'Salvar Alteração' : '+ Adicionar Receita Extra'}
+                    {editingRevenue ? 'Salvar Alteração' : '+ Adicionar Receita'}
                   </button>
                 </div>
               )}
@@ -1698,16 +1759,18 @@ export default function Dashboard({
                           </div>
                           <span className="text-gray-700 font-medium">{rev.description}</span>
                           <span className="text-[10px] text-gray-400">
-                            {mCount > 1
-                              ? `Vigência: ${formatYmShortPT(rev.startMonth)} até ${formatYmShortPT(endYm)} (${mCount} meses)`
-                              : `Competência: ${formatYmShortPT(rev.startMonth)}`}
+                            {rev.recurrence === 'monthly'
+                              ? `Recorrente mensal desde ${formatYmShortPT(rev.startMonth)}${rev.endMonth ? ` até ${formatYmShortPT(rev.endMonth)}` : ' (contínuo)'}`
+                              : mCount > 1
+                                ? `Vigência: ${formatYmShortPT(rev.startMonth)} até ${formatYmShortPT(endYm)} (${mCount} meses)`
+                                : `Competência: ${formatYmShortPT(rev.startMonth)}`}
                           </span>
                         </div>
 
                         <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
                           <span className="font-black text-emerald-700 text-sm privacy-money">
                             {formatCurrency(rev.amount)}
-                            {mCount > 1 && <span className="text-[10px] font-medium text-gray-400">/mês</span>}
+                            {(rev.recurrence === 'monthly' || mCount > 1) && <span className="text-[10px] font-medium text-gray-400">/mês</span>}
                           </span>
                           <div className="flex items-center gap-1">
                             <button

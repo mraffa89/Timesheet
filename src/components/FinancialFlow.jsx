@@ -140,8 +140,13 @@ function getMonthsBetween(startYm, endYm) {
 function isRevenueActiveInMonth(rev, targetYm) {
   if (!rev?.startMonth || !targetYm) return false;
   const diff = getMonthDiff(rev.startMonth, targetYm);
+  if (diff < 0) return false;
+  if (rev.recurrence === 'monthly') {
+    if (rev.endMonth && targetYm > rev.endMonth) return false;
+    return true;
+  }
   const count = Math.max(1, parseInt(rev.monthsCount, 10) || 1);
-  return diff >= 0 && diff < count;
+  return diff < count;
 }
 
 function isExpenseActiveInMonth(exp, targetYm) {

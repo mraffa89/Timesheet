@@ -3,6 +3,14 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.8.1',
+    date: '06/12/2026',
+    title: 'Receitas Fixas Recorrentes Contínuas (Fora do Asaas)',
+    changes: [
+      'Adicionada opção "Recorrente Mensal (Contínuo / Sem fim)" nas Receitas Extras (ex: ganho fixo mensal de R$ 3.500,00 da Blue Smoke fora do Asaas), refletindo automaticamente tanto no Dashboard quanto na projeção mês a mês do Financeiro.'
+    ]
+  },
+  {
     version: '1.8.0',
     date: '06/12/2026',
     title: 'Renovação de Assinaturas com IPCA 12m, Gráfico de Linhas e Custos/Lucro',
