@@ -32,12 +32,14 @@ import {
   EyeOff,
   Send,
   Copy,
-  Check
+  Check,
+  Wallet
 } from 'lucide-react';
 import Dashboard from './components/Dashboard';
 import ClientManager from './components/ClientManager';
 import TimesheetTable from './components/TimesheetTable';
 import InvoiceView from './components/InvoiceView';
+import FinancialFlow from './components/FinancialFlow';
 import ImportModal from './components/ImportModal';
 import ConfirmModal from './components/ConfirmModal';
 import LoginScreen from './components/LoginScreen';
@@ -281,6 +283,24 @@ function App() {
   // Modals visibility
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [isChangelogOpen, setIsChangelogOpen] = useState(false);
+  const [renewalAlertCount, setRenewalAlertCount] = useState(() => {
+    try {
+      const raw = localStorage.getItem('raffa_asaas_financial_snapshot_v1');
+      if (!raw) return 0;
+      const snap = JSON.parse(raw);
+      const today = new Date();
+      const base = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+      return (snap?.subscriptions || []).filter(sub => {
+        const ref = sub.endDate || sub.computedEndDate;
+        if (!ref || !ref.includes('-')) return false;
+        const [y, m, d] = ref.split('-').map(Number);
+        const diff = Math.round((new Date(y, m - 1, d).getTime() - base.getTime()) / (1000 * 60 * 60 * 24));
+        return diff <= 30;
+      }).length;
+    } catch (_) {
+      return 0;
+    }
+  });
   const [confirmModal, setConfirmModal] = useState({
     isOpen: false,
     title: '',
@@ -1535,6 +1555,33 @@ function App() {
           </li>
           <li>
             <button 
+              className={`flex items-center justify-between w-full px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
+                activeTab === 'financial' 
+                  ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
+                  : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
+              }`}
+              onClick={() => setActiveTab('financial')}
+            >
+              <span className="flex items-center gap-3">
+                <Wallet size={18} />
+                <span>Financeiro</span>
+              </span>
+              {renewalAlertCount > 0 && (
+                <span
+                  className={`text-[10px] font-black px-1.5 py-0.5 rounded-full ${
+                    activeTab === 'financial'
+                      ? 'bg-gray-950 text-yellow-400'
+                      : 'bg-amber-100 text-amber-900 border border-amber-300'
+                  }`}
+                  title={`${renewalAlertCount} assinatura(s) vencendo nos próximos 30 dias`}
+                >
+                  {renewalAlertCount}
+                </span>
+              )}
+            </button>
+          </li>
+          <li>
+            <button 
               className={`flex items-center gap-3 w-full px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
                 activeTab === 'freelancers' 
                   ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
@@ -1672,6 +1719,15 @@ function App() {
               clients={clients}
               companyInfo={companyInfo}
               providerIssRate={providerIssRate}
+            />
+          )}
+
+          {activeTab === 'financial' && (
+            <FinancialFlow
+              clients={clients}
+              extraRevenues={extraRevenues}
+              onNavigateToTab={(tab) => setActiveTab(tab)}
+              onRenewalAlertCountChange={setRenewalAlertCount}
             />
           )}
 

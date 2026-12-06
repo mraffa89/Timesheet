@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.7.0',
+    date: '06/12/2026',
+    title: 'Módulo Financeiro & Fluxo de Caixa (Sincronizado com o Asaas)',
+    changes: [
+      'Novo menu lateral "Financeiro" com previsibilidade de faturamento mês a mês (6 ou 12 meses) sincronizada direto com cobranças e assinaturas ativas do Asaas.',
+      'Alerta automático de assinaturas vencendo nos próximos 30 dias (ou 60 dias) com badge na barra lateral para lembrar de reajustar e renovar contratos.',
+      'Gráfico interativo por mês (Recebido, Pendente, Projeção de Assinaturas e Em Atraso) com clique em cada mês, cliente ou cobrança para ver o detalhamento completo e link direto da fatura no Asaas.'
+    ]
+  },
+  {
     version: '1.6.0',
     date: '05/12/2026',
     title: 'Receitas Extras por Cliente no Dashboard (Pontual e Recorrente)',

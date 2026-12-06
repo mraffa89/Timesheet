@@ -1205,3 +1205,212 @@ export async function fetchAsaasTransferReceipt(transferId) {
   }
 }
 
+/**
+ * Helper para avançar uma data YYYY-MM-DD de acordo com o ciclo de assinatura do Asaas
+ */
+export function advanceDateByAsaasCycle(isoDate, cycle = 'MONTHLY', steps = 1) {
+  if (!isoDate || !isoDate.includes('-')) return null;
+  const [y, m, d] = isoDate.split('-').map(Number);
+  if ([y, m, d].some(isNaN)) return null;
+  const date = new Date(y, m - 1, d);
+  const s = Number(steps) || 1;
+
+  switch (String(cycle || 'MONTHLY').toUpperCase()) {
+    case 'WEEKLY':
+      date.setDate(date.getDate() + 7 * s);
+      break;
+    case 'BIWEEKLY':
+      date.setDate(date.getDate() + 14 * s);
+      break;
+    case 'BIMONTHLY':
+      date.setMonth(date.getMonth() + 2 * s);
+      break;
+    case 'QUARTERLY':
+      date.setMonth(date.getMonth() + 3 * s);
+      break;
+    case 'SEMIANNUALLY':
+      date.setMonth(date.getMonth() + 6 * s);
+      break;
+    case 'YEARLY':
+      date.setFullYear(date.getFullYear() + s);
+      break;
+    case 'MONTHLY':
+    default:
+      date.setMonth(date.getMonth() + s);
+      break;
+  }
+
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+/**
+ * Busca o retrato financeiro completo do Asaas para o módulo Financeiro / Fluxo de Caixa:
+ * - Clientes (para mapear nomes/CNPJs)
+ * - Assinaturas Ativas (com cálculo exato de parcelas restantes e data final para alertas de renovação)
+ * - Cobranças emitidas (recebidas, pendentes e vencidas) no intervalo de meses passado + futuro
+ */
+export async function fetchAsaasFinancialSnapshot({ monthsPast = 2, monthsFuture = 12 } = {}) {
+  const token = (localStorage.getItem('raffa_asaas_token') || '').trim();
+  const env = (localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
+
+  if (!token) {
+    throw new Error('Chave de API do Asaas não configurada. Acesse Configurações para informar seu Token do Asaas.');
+  }
+
+  const baseUrl = getAsaasBaseUrl(env);
+  const headers = {
+    'access_token': token,
+    'Content-Type': 'application/json'
+  };
+
+  const fetchPaginated = async (endpointBase, maxItems = 500) => {
+    const all = [];
+    let offset = 0;
+    const limit = 100;
+    let hasMore = true;
+
+    while (hasMore && offset < maxItems) {
+      const sep = endpointBase.includes('?') ? '&' : '?';
+      const res = await fetch(`${baseUrl}${endpointBase}${sep}offset=${offset}&limit=${limit}`, {
+        method: 'GET',
+        headers
+      });
+
+      if (!res.ok) {
+        let errorMsg = `Erro ${res.status}: ${res.statusText}`;
+        try {
+          const errData = await res.json();
+          if (errData.errors && errData.errors.length > 0) {
+            errorMsg = errData.errors.map(e => e.description).join(', ');
+          }
+        } catch (_) {}
+        if (res.status === 401) {
+          throw new Error('Chave de API do Asaas inválida ou não autorizada para o ambiente selecionado.');
+        }
+        throw new Error(`Erro ao consultar Asaas (${endpointBase}): ${errorMsg}`);
+      }
+
+      const data = await res.json();
+      const batch = data.data || [];
+      all.push(...batch);
+
+      if (data.hasMore && batch.length === limit) {
+        offset += limit;
+      } else {
+        hasMore = false;
+      }
+    }
+    return all;
+  };
+
+  // Intervalo de datas para cobranças reais
+  const now = new Date();
+  const startDateObj = new Date(now.getFullYear(), now.getMonth() - monthsPast, 1);
+  const endDateObj = new Date(now.getFullYear(), now.getMonth() + monthsFuture + 1, 0);
+  const startStr = `${startDateObj.getFullYear()}-${String(startDateObj.getMonth() + 1).padStart(2, '0')}-01`;
+  const endStr = `${endDateObj.getFullYear()}-${String(endDateObj.getMonth() + 1).padStart(2, '0')}-${String(endDateObj.getDate()).padStart(2, '0')}`;
+
+  // 1. Busca em paralelo: clientes, assinaturas ativas e cobranças do período
+  const [customersRaw, subscriptionsRaw, paymentsRaw] = await Promise.all([
+    fetchPaginated('/customers', 500),
+    fetchPaginated('/subscriptions?status=ACTIVE', 500),
+    fetchPaginated(`/payments?dueDate[ge]=${startStr}&dueDate[le]=${endStr}`, 1000)
+  ]);
+
+  const customersMap = {};
+  customersRaw.forEach(c => {
+    customersMap[c.id] = {
+      id: c.id,
+      name: c.name || 'Cliente Asaas',
+      cpfCnpj: c.cpfCnpj || '',
+      email: c.email || '',
+      phone: c.phone || c.mobilePhone || ''
+    };
+  });
+
+  // Filtra cobranças válidas (ignora estornadas/deletadas)
+  const validPayments = paymentsRaw
+    .filter(p => !p.deleted && !['REFUNDED', 'REFUND_REQUESTED', 'CHARGEBACK_REQUESTED', 'CHARGEBACK_DISPUTE'].includes(p.status))
+    .map(p => ({
+      id: p.id,
+      customer: p.customer,
+      customerName: customersMap[p.customer]?.name || 'Cliente Asaas',
+      customerCnpj: customersMap[p.customer]?.cpfCnpj || '',
+      subscription: p.subscription || null,
+      installment: p.installment || null,
+      value: parseFloat(p.value) || 0,
+      netValue: parseFloat(p.netValue) || parseFloat(p.value) || 0,
+      billingType: p.billingType || 'UNDEFINED',
+      status: p.status || 'PENDING',
+      dueDate: p.dueDate || '',
+      paymentDate: p.paymentDate || p.clientPaymentDate || '',
+      description: p.description || 'Cobrança Asaas',
+      invoiceUrl: p.invoiceUrl || p.bankSlipUrl || ''
+    }));
+
+  // 2. Para assinaturas ativas com maxPayments e sem endDate, consulta o totalCount de cobranças já geradas
+  // para calcular com precisão quantas parcelas restam e a data estimada de término do contrato.
+  const enrichedSubscriptions = await Promise.all(
+    subscriptionsRaw.map(async (sub) => {
+      let generatedPaymentsCount = null;
+      let remainingPayments = null;
+      let computedEndDate = sub.endDate || null;
+
+      if (sub.maxPayments && Number(sub.maxPayments) > 0) {
+        try {
+          const spRes = await fetch(`${baseUrl}/subscriptions/${sub.id}/payments?limit=1`, {
+            method: 'GET',
+            headers
+          });
+          if (spRes.ok) {
+            const spData = await spRes.json();
+            if (typeof spData.totalCount === 'number') {
+              generatedPaymentsCount = spData.totalCount;
+              remainingPayments = Math.max(0, Number(sub.maxPayments) - generatedPaymentsCount);
+              if (!computedEndDate && sub.nextDueDate) {
+                if (remainingPayments === 0) {
+                  // Última cobrança já foi gerada; pega o maior dueDate conhecido dessa assinatura
+                  const subPays = validPayments
+                    .filter(p => p.subscription === sub.id && p.dueDate)
+                    .sort((a, b) => b.dueDate.localeCompare(a.dueDate));
+                  computedEndDate = subPays[0]?.dueDate || sub.nextDueDate;
+                } else {
+                  // Próximo vencimento já conta como 1 das restantes se ainda não foi gerado; estima última parcela
+                  computedEndDate = advanceDateByAsaasCycle(sub.nextDueDate, sub.cycle, Math.max(0, remainingPayments - 1));
+                }
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      return {
+        id: sub.id,
+        customer: sub.customer,
+        customerName: customersMap[sub.customer]?.name || 'Cliente Asaas',
+        customerCnpj: customersMap[sub.customer]?.cpfCnpj || '',
+        value: parseFloat(sub.value) || 0,
+        cycle: sub.cycle || 'MONTHLY',
+        nextDueDate: sub.nextDueDate || '',
+        endDate: sub.endDate || null,
+        computedEndDate,
+        maxPayments: sub.maxPayments ? Number(sub.maxPayments) : null,
+        generatedPaymentsCount,
+        remainingPayments,
+        billingType: sub.billingType || 'UNDEFINED',
+        description: sub.description || 'Assinatura Mensal',
+        status: sub.status || 'ACTIVE',
+        dateCreated: sub.dateCreated || ''
+      };
+    })
+  );
+
+  return {
+    syncedAt: new Date().toISOString(),
+    environment: env,
+    customersMap,
+    subscriptions: enrichedSubscriptions,
+    payments: validPayments
+  };
+}
+
