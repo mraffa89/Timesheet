@@ -2,7 +2,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import fs from 'fs'
-import { verifySmtp, sendMail, getFiscalIssRates, updateFiscalIssRates, fetchLatestIpca12mFromBcb } from './server.js'
+import { verifySmtp, sendMail, getFiscalIssRates, updateFiscalIssRates, fetchLatestIpca12mFromBcb, runFinancialWhatsAppAlerts } from './server.js'
 
 const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 const buildDateStr = new Date().toLocaleString('pt-BR', {
@@ -46,7 +46,7 @@ function smtpVitePlugin() {
           }
           return;
         }
-        if (req.method === 'POST' && (cleanUrl === '/api/test-smtp' || cleanUrl === '/api/send-email' || cleanUrl === '/api/fiscal/iss-rates')) {
+        if (req.method === 'POST' && (cleanUrl === '/api/test-smtp' || cleanUrl === '/api/send-email' || cleanUrl === '/api/fiscal/iss-rates' || cleanUrl === '/api/fiscal/run-whatsapp-alerts')) {
           let rawBody = '';
           req.on('data', chunk => { rawBody += chunk; });
           req.on('end', async () => {
@@ -74,6 +74,13 @@ function smtpVitePlugin() {
 
               if (cleanUrl === '/api/fiscal/iss-rates') {
                 const result = await updateFiscalIssRates(req, payload);
+                res.statusCode = 200;
+                res.end(JSON.stringify(result));
+                return;
+              }
+
+              if (cleanUrl === '/api/fiscal/run-whatsapp-alerts') {
+                const result = await runFinancialWhatsAppAlerts({ force: Boolean(payload.force) });
                 res.statusCode = 200;
                 res.end(JSON.stringify(result));
                 return;

@@ -574,6 +574,280 @@ export async function fetchLatestIpca12mFromBcb() {
   };
 }
 
+// ═══════════════════════════════════════════════════════════════
+// Rotina de Alertas Financeiros via WhatsApp (Evolution API + Asaas)
+// 1. Clientes com faturas vencidas (OVERDUE)
+// 2. Assinaturas na régua de renovação: 30, 15, 7, 5, 3, 2, 1 dia e vencidas há 1, 3, 5 dias
+// ═══════════════════════════════════════════════════════════════
+
+const RENEWAL_MILESTONE_DAYS = [30, 15, 7, 5, 3, 2, 1, -1, -3, -5];
+
+function serverAdvanceDateByCycle(isoDate, cycle = 'MONTHLY', steps = 1) {
+  if (!isoDate || !isoDate.includes('-')) return null;
+  const [y, m, d] = isoDate.split('-').map(Number);
+  if ([y, m, d].some(isNaN)) return null;
+  const dt = new Date(y, m - 1, d);
+  const s = Number(steps) || 1;
+  switch (String(cycle || 'MONTHLY').toUpperCase()) {
+    case 'WEEKLY': dt.setDate(dt.getDate() + 7 * s); break;
+    case 'BIWEEKLY': dt.setDate(dt.getDate() + 14 * s); break;
+    case 'BIMONTHLY': dt.setMonth(dt.getMonth() + 2 * s); break;
+    case 'QUARTERLY': dt.setMonth(dt.getMonth() + 3 * s); break;
+    case 'SEMIANNUALLY': dt.setMonth(dt.getMonth() + 6 * s); break;
+    case 'YEARLY': dt.setFullYear(dt.getFullYear() + s); break;
+    default: dt.setMonth(dt.getMonth() + s); break;
+  }
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
+function getBrasiliaDateIso() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(new Date());
+  const y = parts.find(p => p.type === 'year')?.value;
+  const m = parts.find(p => p.type === 'month')?.value;
+  const d = parts.find(p => p.type === 'day')?.value;
+  return `${y}-${m}-${d}`;
+}
+
+function getBrasiliaHour() {
+  const hr = new Intl.DateTimeFormat('pt-BR', {
+    timeZone: 'America/Sao_Paulo',
+    hour: '2-digit',
+    hour12: false
+  }).format(new Date());
+  return parseInt(hr, 10) || 0;
+}
+
+function diffDaysIso(targetIso, todayIso) {
+  if (!targetIso || !todayIso) return null;
+  const [ty, tm, td] = targetIso.split('-').map(Number);
+  const [cy, cm, cd] = todayIso.split('-').map(Number);
+  if ([ty, tm, td, cy, cm, cd].some(isNaN)) return null;
+  const t = Date.UTC(ty, tm - 1, td);
+  const c = Date.UTC(cy, cm - 1, cd);
+  return Math.round((t - c) / (1000 * 60 * 60 * 24));
+}
+
+function formatMoneyBr(val) {
+  return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(val) || 0);
+}
+
+function formatDateBrServer(iso) {
+  if (!iso || !iso.includes('-')) return iso || '-';
+  const [y, m, d] = iso.split('-');
+  return `${d}/${m}/${y}`;
+}
+
+export async function runFinancialWhatsAppAlerts({ force = false } = {}) {
+  const db = getServerSupabase();
+  const { data: rows, error } = await db
+    .from('system_settings')
+    .select('key, value')
+    .in('key', [
+      'raffa_asaas_token',
+      'raffa_asaas_env',
+      'raffa_evolution_api_url',
+      'raffa_evolution_instance',
+      'raffa_evolution_api_key',
+      'raffa_company_info',
+      'raffa_financial_cancelled_subs_v1',
+      'raffa_financial_whatsapp_alerts_config_v1',
+      'raffa_financial_alerts_sent_log_v1'
+    ]);
+
+  if (error) {
+    throw new Error(`Erro ao ler configurações no Supabase: ${error.message}`);
+  }
+
+  const settings = {};
+  (rows || []).forEach(r => { settings[r.key] = r.value; });
+
+  const config = (settings.raffa_financial_whatsapp_alerts_config_v1 && typeof settings.raffa_financial_whatsapp_alerts_config_v1 === 'object')
+    ? settings.raffa_financial_whatsapp_alerts_config_v1
+    : {};
+
+  if (!force && !config.enabled) {
+    return { success: true, skipped: true, reason: 'Alertas automáticos de WhatsApp desativados.' };
+  }
+
+  const asaasToken = String(settings.raffa_asaas_token || '').trim();
+  const asaasEnv = String(settings.raffa_asaas_env || 'production').trim();
+  const evoUrl = String(settings.raffa_evolution_api_url || '').trim();
+  const evoInstance = String(settings.raffa_evolution_instance || '').trim();
+  const evoKey = String(settings.raffa_evolution_api_key || '').trim();
+  const targetPhone = String(config.phone || settings.raffa_company_info?.phone || '').trim();
+
+  if (!asaasToken) throw new Error('Token do Asaas não encontrado na nuvem (Supabase).');
+  if (!evoUrl || !evoInstance || !evoKey) throw new Error('Evolution API (WhatsApp) não configurada na nuvem (Configurações).');
+  if (!targetPhone) throw new Error('Número de WhatsApp destino não informado nos Alertas Financeiros.');
+
+  const asaasBase = asaasEnv === 'production' ? 'https://api.asaas.com/v3' : 'https://sandbox.asaas.com/v3';
+  const asaasHeaders = { access_token: asaasToken, 'Content-Type': 'application/json' };
+
+  const [custRes, overdueRes, activeSubsRes, expiredSubsRes] = await Promise.all([
+    fetch(`${asaasBase}/customers?limit=100`, { headers: asaasHeaders }),
+    fetch(`${asaasBase}/payments?status=OVERDUE&limit=100`, { headers: asaasHeaders }),
+    fetch(`${asaasBase}/subscriptions?status=ACTIVE&limit=100`, { headers: asaasHeaders }),
+    fetch(`${asaasBase}/subscriptions?status=EXPIRED&limit=100`, { headers: asaasHeaders }).catch(() => null)
+  ]);
+
+  const customersMap = {};
+  if (custRes.ok) {
+    const cd = await custRes.json();
+    (cd.data || []).forEach(c => { customersMap[c.id] = c.name || 'Cliente'; });
+  }
+
+  const overduePayments = overdueRes.ok ? ((await overdueRes.json()).data || []).filter(p => !p.deleted) : [];
+  const activeSubs = activeSubsRes.ok ? ((await activeSubsRes.json()).data || []) : [];
+  const expiredSubs = (expiredSubsRes && expiredSubsRes.ok) ? ((await expiredSubsRes.json()).data || []) : [];
+
+  const todayIso = getBrasiliaDateIso();
+  const cancelledSet = new Set(Array.isArray(settings.raffa_financial_cancelled_subs_v1) ? settings.raffa_financial_cancelled_subs_v1 : []);
+  const sentLog = (settings.raffa_financial_alerts_sent_log_v1 && typeof settings.raffa_financial_alerts_sent_log_v1 === 'object')
+    ? { ...settings.raffa_financial_alerts_sent_log_v1 }
+    : {};
+
+  const sentMessages = [];
+
+  // 1. Alerta de Faturas Vencidas (OVERDUE)
+  const notifyOverdue = config.notifyOverdue !== false;
+  const overdueLogKey = `overdue_${todayIso}`;
+  if (notifyOverdue && overduePayments.length > 0 && (force || !sentLog[overdueLogKey])) {
+    const totalOverdue = overduePayments.reduce((s, p) => s + (parseFloat(p.value) || 0), 0);
+    const lines = overduePayments.slice(0, 15).map(p => {
+      const cName = customersMap[p.customer] || 'Cliente Asaas';
+      const daysLate = Math.abs(diffDaysIso(p.dueDate, todayIso) || 0);
+      return `• *${cName}* — ${formatMoneyBr(p.value)} (venc. ${formatDateBrServer(p.dueDate)} • ${daysLate}d atraso)`;
+    });
+    const text =
+      `⚠️ *Alerta Financeiro — Faturas Vencidas (Asaas)*\n\n` +
+      `Existem *${overduePayments.length}* fatura(s) em atraso somando *${formatMoneyBr(totalOverdue)}*:\n\n` +
+      lines.join('\n') +
+      (overduePayments.length > 15 ? `\n... e mais ${overduePayments.length - 15} faturas.` : '') +
+      `\n\nAcesse o painel Financeiro para detalhes.`;
+
+    await sendEvolutionWhatsAppMessage({
+      serverUrl: evoUrl,
+      instance: evoInstance,
+      apiKey: evoKey,
+      number: targetPhone,
+      text
+    });
+    sentLog[overdueLogKey] = new Date().toISOString();
+    sentMessages.push({ type: 'overdue', count: overduePayments.length });
+  }
+
+  // 2. Régua de Renovação de Assinaturas: 30, 15, 7, 5, 3, 2, 1 dia e vencidas -1, -3, -5 dias
+  const notifyRenewals = config.notifyRenewals !== false;
+  if (notifyRenewals) {
+    const allSubs = [...activeSubs, ...expiredSubs];
+    const renewalAlertsToSend = [];
+
+    for (const sub of allSubs) {
+      if (cancelledSet.has(sub.id)) continue;
+
+      let endDateRef = sub.endDate || null;
+      if (!endDateRef && sub.maxPayments && Number(sub.maxPayments) > 0 && sub.nextDueDate) {
+        try {
+          const spRes = await fetch(`${asaasBase}/subscriptions/${sub.id}/payments?limit=1`, { headers: asaasHeaders });
+          if (spRes.ok) {
+            const spData = await spRes.json();
+            if (typeof spData.totalCount === 'number') {
+              const remaining = Math.max(0, Number(sub.maxPayments) - spData.totalCount);
+              endDateRef = remaining === 0
+                ? sub.nextDueDate
+                : serverAdvanceDateByCycle(sub.nextDueDate, sub.cycle, Math.max(0, remaining - 1));
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (!endDateRef) continue;
+      const daysUntilEnd = diffDaysIso(endDateRef, todayIso);
+      if (daysUntilEnd === null) continue;
+
+      // Verifica se o cliente JÁ foi renovado (existe outra assinatura ACTIVE mais nova/posterior para o mesmo cliente)
+      const hasNewerActiveSub = activeSubs.some(other =>
+        other.id !== sub.id &&
+        other.customer === sub.customer &&
+        ((other.nextDueDate && other.nextDueDate > endDateRef) || (other.dateCreated && sub.dateCreated && other.dateCreated > sub.dateCreated))
+      );
+      if (hasNewerActiveSub) continue;
+
+      // Na execução automática, dispara exatamente nos marcos da régua [30, 15, 7, 5, 3, 2, 1, -1, -3, -5].
+      // No disparo manual de teste (force: true), inclui qualquer assinatura entre -15 e +30 dias!
+      const matchesRule = force
+        ? (daysUntilEnd <= 30 && daysUntilEnd >= -15)
+        : RENEWAL_MILESTONE_DAYS.includes(daysUntilEnd);
+
+      const logKey = `renewal_${sub.id}_${daysUntilEnd}_${todayIso}`;
+      if (matchesRule && (force || !sentLog[logKey])) {
+        renewalAlertsToSend.push({
+          sub,
+          customerName: customersMap[sub.customer] || 'Cliente Asaas',
+          endDateRef,
+          daysUntilEnd,
+          logKey
+        });
+      }
+    }
+
+    if (renewalAlertsToSend.length > 0) {
+      const lines = renewalAlertsToSend.map(item => {
+        const statusTxt = item.daysUntilEnd < 0
+          ? `🔴 *VENCIDA há ${Math.abs(item.daysUntilEnd)} dia(s)*`
+          : item.daysUntilEnd === 0
+            ? `🟠 *VENCE HOJE*`
+            : `🟡 *Vence em ${item.daysUntilEnd} dia(s)*`;
+        return `• *${item.customerName}* — ${formatMoneyBr(item.sub.value)}/mês\n  ${statusTxt} (Fim: ${formatDateBrServer(item.endDateRef)})`;
+      });
+
+      const text =
+        `🔔 *Alerta de Renovação de Contratos (Asaas)*\n\n` +
+        `Assinaturas na régua de renovação/reajuste:\n\n` +
+        lines.join('\n\n') +
+        `\n\nAbra a aba *Financeiro* do Timesheet para renovar com IPCA automático ou marcar como não renovada.`;
+
+      await sendEvolutionWhatsAppMessage({
+        serverUrl: evoUrl,
+        instance: evoInstance,
+        apiKey: evoKey,
+        number: targetPhone,
+        text
+      });
+
+      renewalAlertsToSend.forEach(item => {
+        sentLog[item.logKey] = new Date().toISOString();
+      });
+      sentMessages.push({ type: 'renewals', count: renewalAlertsToSend.length });
+    }
+  }
+
+  // Persiste log de envios (mantendo só os últimos 150 registros)
+  const logEntries = Object.entries(sentLog).slice(-150);
+  await db.from('system_settings').upsert([
+    {
+      key: 'raffa_financial_alerts_sent_log_v1',
+      value: Object.fromEntries(logEntries),
+      updated_at: new Date().toISOString()
+    }
+  ], { onConflict: 'key' });
+
+  return {
+    success: true,
+    today: todayIso,
+    overdueFound: overduePayments.length,
+    sentMessages,
+    message: sentMessages.length > 0
+      ? `Alertas enviados com sucesso via WhatsApp para ${targetPhone}! (${sentMessages.map(m => `${m.type}: ${m.count}`).join(', ')})`
+      : 'Verificação concluída: nenhum alerta pendente para disparar neste momento.'
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   setCors(res);
 
@@ -620,7 +894,8 @@ const server = http.createServer(async (req, res) => {
     '/api/send-email',
     '/api/evolution/test-connection',
     '/api/evolution/send-message',
-    '/api/fiscal/iss-rates'
+    '/api/fiscal/iss-rates',
+    '/api/fiscal/run-whatsapp-alerts'
   ];
 
   if (req.method === 'POST' && allowedPostEndpoints.includes(cleanUrl)) {
@@ -677,6 +952,13 @@ const server = http.createServer(async (req, res) => {
           res.end(JSON.stringify(result));
           return;
         }
+
+        if (cleanUrl === '/api/fiscal/run-whatsapp-alerts') {
+          const result = await runFinancialWhatsAppAlerts({ force: Boolean(payload.force) });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+          return;
+        }
       } catch (err) {
         console.error(`Erro ao processar ${cleanUrl}:`, err.message);
         res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
@@ -698,8 +980,24 @@ import { fileURLToPath } from 'url';
 const isMain = process.argv[1] === fileURLToPath(import.meta.url);
 if (isMain) {
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[API Server] Servidor de e-mails e Evolution API ativo na porta ${PORT}`);
+    console.log(`[API Server] Servidor de e-mails, Evolution API e Alertas Financeiros ativo na porta ${PORT}`);
   });
+
+  // Agendador diário automático de alertas financeiros via WhatsApp (verifica a cada 30 min a partir das 09h BRT)
+  let lastAutoCheckDay = '';
+  setInterval(async () => {
+    try {
+      const todayBrt = getBrasiliaDateIso();
+      const hourBrt = getBrasiliaHour();
+      if (hourBrt >= 9 && lastAutoCheckDay !== todayBrt) {
+        lastAutoCheckDay = todayBrt;
+        const res = await runFinancialWhatsAppAlerts({ force: false });
+        console.log('[Financial Alerts Scheduler]', todayBrt, res);
+      }
+    } catch (err) {
+      console.warn('[Financial Alerts Scheduler] Aviso:', err.message || err);
+    }
+  }, 30 * 60 * 1000);
 }
 
 export default server;

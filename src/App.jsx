@@ -196,6 +196,31 @@ function App() {
     } catch (_) {}
     return [];
   });
+  const [cancelledSubs, setCancelledSubs] = useState(() => {
+    try {
+      const saved = localStorage.getItem('raffa_financial_cancelled_subs_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (_) {}
+    return [];
+  });
+  const [whatsappAlertsConfig, setWhatsappAlertsConfig] = useState(() => {
+    try {
+      const saved = localStorage.getItem('raffa_financial_whatsapp_alerts_config_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch (_) {}
+    return {
+      enabled: false,
+      phone: '',
+      notifyOverdue: true,
+      notifyRenewals: true
+    };
+  });
   const [isLoading, setIsLoading] = useState(true);
   const [isOnline, setIsOnline] = useState(false);
   const [asaasToken, setAsaasToken] = useState(localStorage.getItem('raffa_asaas_token') || '');
@@ -496,6 +521,14 @@ function App() {
                 setExcludedProjectionSubs(cloudSettings.raffa_financial_excluded_subs_v1);
                 localStorage.setItem('raffa_financial_excluded_subs_v1', JSON.stringify(cloudSettings.raffa_financial_excluded_subs_v1));
               }
+              if (Array.isArray(cloudSettings.raffa_financial_cancelled_subs_v1)) {
+                setCancelledSubs(cloudSettings.raffa_financial_cancelled_subs_v1);
+                localStorage.setItem('raffa_financial_cancelled_subs_v1', JSON.stringify(cloudSettings.raffa_financial_cancelled_subs_v1));
+              }
+              if (cloudSettings.raffa_financial_whatsapp_alerts_config_v1 && typeof cloudSettings.raffa_financial_whatsapp_alerts_config_v1 === 'object') {
+                setWhatsappAlertsConfig(cloudSettings.raffa_financial_whatsapp_alerts_config_v1);
+                localStorage.setItem('raffa_financial_whatsapp_alerts_config_v1', JSON.stringify(cloudSettings.raffa_financial_whatsapp_alerts_config_v1));
+              }
 
               // 2. Migração automática: envia para o Supabase chaves que já existiam localmente e ainda não estão na nuvem
               const backfill = {};
@@ -509,7 +542,9 @@ function App() {
                       key === 'raffa_planyway_board_map_v1' ||
                       key === 'raffa_extra_revenues_v1' ||
                       key === 'raffa_financial_expenses_v1' ||
-                      key === 'raffa_financial_excluded_subs_v1'
+                      key === 'raffa_financial_excluded_subs_v1' ||
+                      key === 'raffa_financial_cancelled_subs_v1' ||
+                      key === 'raffa_financial_whatsapp_alerts_config_v1'
                     ) {
                       try {
                         backfill[key] = JSON.parse(localVal);
@@ -619,6 +654,40 @@ function App() {
     setExcludedProjectionSubs(next);
     localStorage.setItem('raffa_financial_excluded_subs_v1', JSON.stringify(next));
     syncSettingsToCloud({ raffa_financial_excluded_subs_v1: next });
+  };
+
+  const handleMarkSubCancelled = (subId, markClientInactive = false, customerCnpj = '', customerName = '') => {
+    if (!subId) return;
+    const nextCancelled = cancelledSubs.includes(subId) ? cancelledSubs : [...cancelledSubs, subId];
+    setCancelledSubs(nextCancelled);
+    localStorage.setItem('raffa_financial_cancelled_subs_v1', JSON.stringify(nextCancelled));
+
+    const nextExcluded = excludedProjectionSubs.includes(subId) ? excludedProjectionSubs : [...excludedProjectionSubs, subId];
+    setExcludedProjectionSubs(nextExcluded);
+    localStorage.setItem('raffa_financial_excluded_subs_v1', JSON.stringify(nextExcluded));
+
+    syncSettingsToCloud({
+      raffa_financial_cancelled_subs_v1: nextCancelled,
+      raffa_financial_excluded_subs_v1: nextExcluded
+    });
+
+    if (markClientInactive) {
+      const cleanCnpj = String(customerCnpj || '').replace(/\D/g, '');
+      const targetName = String(customerName || '').trim().toLowerCase();
+      const matchedClient = clients.find(c =>
+        (cleanCnpj && String(c.cnpj || '').replace(/\D/g, '') === cleanCnpj) ||
+        (targetName && String(c.name || '').trim().toLowerCase() === targetName)
+      );
+      if (matchedClient && matchedClient.isActive !== false) {
+        handleUpdateClient({ ...matchedClient, isActive: false });
+      }
+    }
+  };
+
+  const handleSaveWhatsappAlertsConfig = (nextConfig) => {
+    setWhatsappAlertsConfig(nextConfig);
+    localStorage.setItem('raffa_financial_whatsapp_alerts_config_v1', JSON.stringify(nextConfig));
+    syncSettingsToCloud({ raffa_financial_whatsapp_alerts_config_v1: nextConfig });
   };
 
   const loadLocalStorageFallback = () => {
@@ -1796,6 +1865,11 @@ function App() {
               onDeleteExpense={handleDeleteFinancialExpense}
               excludedProjectionSubs={excludedProjectionSubs}
               onToggleExcludeProjectionSub={handleToggleExcludeProjectionSub}
+              cancelledSubs={cancelledSubs}
+              onMarkSubCancelled={handleMarkSubCancelled}
+              whatsappAlertsConfig={whatsappAlertsConfig}
+              onSaveWhatsappAlertsConfig={handleSaveWhatsappAlertsConfig}
+              companyPhone={companyInfo?.phone || ''}
               freelancers={freelancers}
               freelancerTasks={freelancerTasks}
               onNavigateToTab={(tab) => setActiveTab(tab)}

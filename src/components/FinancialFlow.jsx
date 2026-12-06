@@ -23,7 +23,9 @@ import {
   Receipt,
   EyeOff,
   Eye,
-  RotateCcw
+  RotateCcw,
+  MessageCircle,
+  Ban
 } from 'lucide-react';
 import {
   fetchAsaasFinancialSnapshot,
@@ -217,13 +219,19 @@ export default function FinancialFlow({
   onDeleteExpense,
   excludedProjectionSubs = [],
   onToggleExcludeProjectionSub,
+  cancelledSubs = [],
+  onMarkSubCancelled,
+  whatsappAlertsConfig = {},
+  onSaveWhatsappAlertsConfig,
+  companyPhone = '',
   freelancers = [],
   freelancerTasks = [],
   onNavigateToTab,
   onRenewalAlertCountChange
 }) {
   const nowObj = useMemo(() => new Date(), []);
-  const currentMonthKey = `${nowObj.getFullYear()}-${String(nowObj.getMonth() + 1).padStart(2, '0')}`;
+  const currentYear = nowObj.getFullYear();
+  const currentMonthKey = `${currentYear}-${String(nowObj.getMonth() + 1).padStart(2, '0')}`;
   const prevMonthKey = useMemo(() => addMonthsYm(currentMonthKey, -1), [currentMonthKey]);
 
   const [snapshot, setSnapshot] = useState(() => {
@@ -240,19 +248,44 @@ export default function FinancialFlow({
   // Filtros gerais do topo: 'current_month' | 'prev_month' | 'select_month' | 'custom_range'
   const [periodFilter, setPeriodFilter] = useState('current_month');
   const [selectedMonth, setSelectedMonth] = useState(currentMonthKey);
-  const [customStartMonth, setCustomStartMonth] = useState(addMonthsYm(currentMonthKey, -2));
-  const [customEndMonth, setCustomEndMonth] = useState(currentMonthKey);
+  const [customStartDate, setCustomStartDate] = useState(`${currentYear}-01-01`);
+  const [customEndDate, setCustomEndDate] = useState(`${currentYear}-12-31`);
 
   // Horizonte do gráfico de linhas (padrão: 3 meses atrás e 6 meses à frente)
   const [futureHorizon, setFutureHorizon] = useState(6); // 6 | 12
-  const [activeSubTab, setActiveSubTab] = useState('month'); // 'month' | 'subscriptions' | 'expenses'
+  const [activeSubTab, setActiveSubTab] = useState('month'); // 'month' | 'subscriptions' | 'expenses' | 'dre'
   const [monthViewMode, setMonthViewMode] = useState('clients'); // 'clients' | 'charges'
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [renewalWindowDays, setRenewalWindowDays] = useState(30); // 30 | 60
   const [includeExtraRevenues, setIncludeExtraRevenues] = useState(true);
   const [includeFreelancerCosts, setIncludeFreelancerCosts] = useState(true);
-  const [hoveredMonthKey, setHoveredMonthKey] = useState(null);
+
+  // Popup de detalhes ao clicar em um ponto do gráfico (sem hover instável!)
+  const [chartMonthModalData, setChartMonthModalData] = useState(null);
+
+  // Modal de configuração de Alertas Automáticos WhatsApp
+  const [isAlertsModalOpen, setIsAlertsModalOpen] = useState(false);
+  const [alertEnabled, setAlertEnabled] = useState(Boolean(whatsappAlertsConfig?.enabled));
+  const [alertPhone, setAlertPhone] = useState(whatsappAlertsConfig?.phone || companyPhone || '');
+  const [alertOverdue, setAlertOverdue] = useState(whatsappAlertsConfig?.notifyOverdue !== false);
+  const [alertRenewals, setAlertRenewals] = useState(whatsappAlertsConfig?.notifyRenewals !== false);
+  const [isTestingAlerts, setIsTestingAlerts] = useState(false);
+  const [alertFeedback, setAlertFeedback] = useState(null);
+
+  useEffect(() => {
+    setAlertEnabled(Boolean(whatsappAlertsConfig?.enabled));
+    setAlertPhone(whatsappAlertsConfig?.phone || companyPhone || '');
+    setAlertOverdue(whatsappAlertsConfig?.notifyOverdue !== false);
+    setAlertRenewals(whatsappAlertsConfig?.notifyRenewals !== false);
+  }, [whatsappAlertsConfig, companyPhone]);
+
+  const detailsSectionRef = React.useRef(null);
+  const scrollToDetails = () => {
+    setTimeout(() => {
+      detailsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
 
   // Modal de detalhes de cliente
   const [selectedCustomerId, setSelectedCustomerId] = useState(null);
@@ -287,15 +320,18 @@ export default function FinancialFlow({
 
   const hasAsaasToken = !!(localStorage.getItem('raffa_asaas_token') || '').trim();
   const excludedSubSet = useMemo(() => new Set(excludedProjectionSubs || []), [excludedProjectionSubs]);
+  const cancelledSubSet = useMemo(() => new Set(cancelledSubs || []), [cancelledSubs]);
 
   const handleSyncAsaas = async () => {
     setIsSyncing(true);
     setSyncError('');
     try {
-      const data = await fetchAsaasFinancialSnapshot({ monthsPast: 3, monthsFuture: 12 });
-      setSnapshot(data);
+      // Busca últimos 14 meses (ano inteiro + margem) e próximos 12 meses para análises anuais precisas
+      const data = await fetchAsaasFinancialSnapshot({ monthsPast: 14, monthsFuture: 12 });
+      const stamped = { ...data, monthsPastLoaded: 14 };
+      setSnapshot(stamped);
       try {
-        localStorage.setItem(SNAPSHOT_CACHE_KEY, JSON.stringify(data));
+        localStorage.setItem(SNAPSHOT_CACHE_KEY, JSON.stringify(stamped));
       } catch (_) {}
     } catch (err) {
       setSyncError(err.message || 'Erro ao sincronizar dados financeiros do Asaas.');
@@ -305,33 +341,50 @@ export default function FinancialFlow({
   };
 
   useEffect(() => {
-    if (hasAsaasToken && !snapshot && !isSyncing) {
+    // Se não há snapshot ou se o snapshot antigo foi salvo com janela curta (< 14 meses), sincroniza automaticamente
+    if (hasAsaasToken && (!snapshot || (snapshot.monthsPastLoaded || 0) < 14) && !isSyncing) {
       handleSyncAsaas();
     }
   }, [hasAsaasToken]);
 
-  // 3 meses para trás + 6 (ou 12) meses para frente
+  // Lista de meses para o seletor amigável (14 meses atrás até +12 meses à frente)
+  const selectableMonthsList = useMemo(() => getMonthRangeKeys(14, 12), []);
+
+  // 3 meses para trás + 6 (ou 12) meses para frente no gráfico
   const chartMonthKeys = useMemo(() => getMonthRangeKeys(3, futureHorizon), [futureHorizon]);
 
-  // Meses ativos conforme o filtro geral do topo
-  const activePeriodMonths = useMemo(() => {
-    if (periodFilter === 'current_month') return [currentMonthKey];
-    if (periodFilter === 'prev_month') return [prevMonthKey];
-    if (periodFilter === 'select_month') return [selectedMonth || currentMonthKey];
-    // custom_range
-    const start = customStartMonth <= customEndMonth ? customStartMonth : customEndMonth;
-    const end = customStartMonth <= customEndMonth ? customEndMonth : customStartMonth;
-    return getMonthsBetween(start, end);
-  }, [periodFilter, currentMonthKey, prevMonthKey, selectedMonth, customStartMonth, customEndMonth]);
+  // Meses ativos e intervalo exato de datas conforme o filtro geral do topo
+  const { activePeriodMonths, customDateRange } = useMemo(() => {
+    if (periodFilter === 'current_month') {
+      return { activePeriodMonths: [currentMonthKey], customDateRange: null };
+    }
+    if (periodFilter === 'prev_month') {
+      return { activePeriodMonths: [prevMonthKey], customDateRange: null };
+    }
+    if (periodFilter === 'select_month') {
+      return { activePeriodMonths: [selectedMonth || currentMonthKey], customDateRange: null };
+    }
+    const sDate = customStartDate <= customEndDate ? customStartDate : customEndDate;
+    const eDate = customStartDate <= customEndDate ? customEndDate : customStartDate;
+    const sYm = (sDate || currentMonthKey).slice(0, 7);
+    const eYm = (eDate || currentMonthKey).slice(0, 7);
+    return {
+      activePeriodMonths: getMonthsBetween(sYm, eYm),
+      customDateRange: { start: sDate, end: eDate }
+    };
+  }, [periodFilter, currentMonthKey, prevMonthKey, selectedMonth, customStartDate, customEndDate]);
 
   const activePeriodLabel = useMemo(() => {
+    if (periodFilter === 'custom_range' && customDateRange) {
+      return `${formatDateBr(customDateRange.start)} até ${formatDateBr(customDateRange.end)}`;
+    }
     if (activePeriodMonths.length === 1) {
       return formatMonthLabelPT(activePeriodMonths[0]);
     }
     const first = activePeriodMonths[0];
     const last = activePeriodMonths[activePeriodMonths.length - 1];
     return `${formatMonthLabelPT(first, true)} até ${formatMonthLabelPT(last, true)} (${activePeriodMonths.length} meses)`;
-  }, [activePeriodMonths]);
+  }, [periodFilter, customDateRange, activePeriodMonths]);
 
   // União de todos os meses que precisamos calcular (gráfico + período filtrado)
   const allComputedMonthKeys = useMemo(() => {
@@ -339,13 +392,15 @@ export default function FinancialFlow({
     return Array.from(set).sort();
   }, [chartMonthKeys, activePeriodMonths]);
 
-  // Assinaturas enriquecidas + alertas de renovação
+  // Assinaturas enriquecidas + alertas de renovação (inclui vencidas não renovadas e para automaticamente quando renovada ou marcada como cancelada)
   const { subscriptionsWithAlerts, expiringSoonCount30, expiringSoonList, mrrTotal } = useMemo(() => {
     const subs = snapshot?.subscriptions || [];
+    const activeOnlySubs = subs.filter(s => s.status === 'ACTIVE');
     let mrr = 0;
 
     const enriched = subs.map(sub => {
-      const isExcluded = excludedSubSet.has(sub.id);
+      const isCancelled = cancelledSubSet.has(sub.id);
+      const isExcluded = isCancelled || excludedSubSet.has(sub.id);
       const cycleMultiplier = {
         WEEKLY: 4.33,
         BIWEEKLY: 2.16,
@@ -355,18 +410,28 @@ export default function FinancialFlow({
         SEMIANNUALLY: 1 / 6,
         YEARLY: 1 / 12
       }[String(sub.cycle || 'MONTHLY').toUpperCase()] || 1;
-      if (!isExcluded) {
+      if (sub.status === 'ACTIVE' && !isExcluded) {
         mrr += (parseFloat(sub.value) || 0) * cycleMultiplier;
       }
 
-      const endDateRef = sub.endDate || sub.computedEndDate || null;
+      const endDateRef = sub.endDate || sub.computedEndDate || (sub.status === 'EXPIRED' ? sub.nextDueDate : null) || null;
       const daysUntilEnd = endDateRef ? getDaysUntil(endDateRef) : null;
-      const isExpiring30 = !isExcluded && daysUntilEnd !== null && daysUntilEnd <= 30;
-      const isExpiringWindow = !isExcluded && daysUntilEnd !== null && daysUntilEnd <= renewalWindowDays;
+
+      // Verifica se o cliente JÁ tem outra assinatura ACTIVE mais nova/posterior (ou seja, já foi renovada!)
+      const alreadyRenewed = !!(endDateRef && activeOnlySubs.some(other =>
+        other.id !== sub.id &&
+        other.customer === sub.customer &&
+        ((other.nextDueDate && other.nextDueDate > endDateRef) || (other.dateCreated && sub.dateCreated && other.dateCreated > sub.dateCreated))
+      ));
+
+      const isExpiring30 = !isCancelled && !alreadyRenewed && daysUntilEnd !== null && daysUntilEnd <= 30;
+      const isExpiringWindow = !isCancelled && !alreadyRenewed && daysUntilEnd !== null && daysUntilEnd <= renewalWindowDays;
 
       return {
         ...sub,
+        isCancelled,
         isExcluded,
+        alreadyRenewed,
         endDateRef,
         daysUntilEnd,
         isExpiring30,
@@ -375,6 +440,7 @@ export default function FinancialFlow({
     });
 
     enriched.sort((a, b) => {
+      if (a.isCancelled !== b.isCancelled) return a.isCancelled ? 1 : -1;
       if (a.isExcluded !== b.isExcluded) return a.isExcluded ? 1 : -1;
       if (a.daysUntilEnd !== null && b.daysUntilEnd === null) return -1;
       if (a.daysUntilEnd === null && b.daysUntilEnd !== null) return 1;
@@ -390,7 +456,7 @@ export default function FinancialFlow({
       expiringSoonList: enriched.filter(s => s.isExpiringWindow),
       mrrTotal: mrr
     };
-  }, [snapshot, renewalWindowDays, excludedSubSet]);
+  }, [snapshot, renewalWindowDays, excludedSubSet, cancelledSubSet]);
 
   useEffect(() => {
     if (onRenewalAlertCountChange) {
@@ -462,7 +528,7 @@ export default function FinancialFlow({
     const projectedCustomerSubMonths = new Set();
 
     sortedSubsForProj.forEach(sub => {
-      if (excludedSubSet.has(sub.id)) return;
+      if (sub.status !== 'ACTIVE' || excludedSubSet.has(sub.id) || cancelledSubSet.has(sub.id)) return;
       const val = parseFloat(sub.value) || 0;
       if (!sub.nextDueDate || val <= 0) return;
 
@@ -602,6 +668,7 @@ export default function FinancialFlow({
     chartMonthKeys,
     currentMonthKey,
     excludedSubSet,
+    cancelledSubSet,
     includeExtraRevenues,
     extraRevenues,
     clients,
@@ -611,7 +678,7 @@ export default function FinancialFlow({
     freelancerTasks
   ]);
 
-  // Agregado do período selecionado nos filtros gerais do topo
+  // Agregado do período selecionado nos filtros gerais do topo (respeitando datas exatas no Período Personalizado)
   const activePeriodData = useMemo(() => {
     const agg = {
       received: 0,
@@ -632,24 +699,36 @@ export default function FinancialFlow({
     activePeriodMonths.forEach(ym => {
       const m = monthlyDataMap[ym];
       if (!m) return;
-      agg.received += m.received;
-      agg.pending += m.pending;
-      agg.overdue += m.overdue;
-      agg.projected += m.projected;
-      agg.extra += m.extra;
-      agg.grossTotal += m.grossTotal;
+
+      const filteredItemsForMonth = customDateRange
+        ? m.items.filter(item => {
+            if (!item.dueDate) return true;
+            return item.dueDate >= customDateRange.start && item.dueDate <= customDateRange.end;
+          })
+        : m.items;
+
+      filteredItemsForMonth.forEach(item => {
+        const val = parseFloat(item.value) || 0;
+        if (item.source === 'projection') agg.projected += val;
+        else if (item.source === 'extra_revenue') agg.extra += val;
+        else if (RECEIVED_STATUSES.includes(item.status)) agg.received += val;
+        else if (item.status === 'OVERDUE') agg.overdue += val;
+        else agg.pending += val;
+      });
+
+      agg.items.push(...filteredItemsForMonth);
       agg.expensesManual += m.expensesManual;
       agg.expensesFreelancers += m.expensesFreelancers;
       agg.expensesTotal += m.expensesTotal;
-      agg.items.push(...m.items);
       agg.expenseItems.push(...m.expenseItems);
     });
 
+    agg.grossTotal = agg.received + agg.pending + agg.overdue + agg.projected + agg.extra;
     agg.netProfit = agg.grossTotal - agg.expensesTotal;
     agg.profitMargin = agg.grossTotal > 0 ? (agg.netProfit / agg.grossTotal) * 100 : 0;
     agg.items.sort((a, b) => (a.dueDate || '').localeCompare(b.dueDate || ''));
     return agg;
-  }, [activePeriodMonths, monthlyDataMap]);
+  }, [activePeriodMonths, monthlyDataMap, customDateRange]);
 
   // Filtragem dos itens do período selecionado
   const filteredPeriodItems = useMemo(() => {
@@ -964,10 +1043,67 @@ export default function FinancialFlow({
     };
   }, [chartSeries]);
 
-  const hoveredPoint = useMemo(
-    () => lineChartGeometry.points.find(p => p.monthKey === hoveredMonthKey) || null,
-    [lineChartGeometry.points, hoveredMonthKey]
-  );
+  const handleSaveAlertsModal = (e) => {
+    e.preventDefault();
+    const nextCfg = {
+      enabled: alertEnabled,
+      phone: alertPhone.trim(),
+      notifyOverdue: alertOverdue,
+      notifyRenewals: alertRenewals
+    };
+    if (onSaveWhatsappAlertsConfig) {
+      onSaveWhatsappAlertsConfig(nextCfg);
+    }
+    setAlertFeedback({ type: 'success', text: '✓ Configurações de alertas WhatsApp salvas na nuvem!' });
+  };
+
+  const handleRunWhatsappAlertsNow = async () => {
+    const nextCfg = {
+      enabled: alertEnabled,
+      phone: alertPhone.trim(),
+      notifyOverdue: alertOverdue,
+      notifyRenewals: alertRenewals
+    };
+    if (onSaveWhatsappAlertsConfig) {
+      onSaveWhatsappAlertsConfig(nextCfg);
+    }
+    setIsTestingAlerts(true);
+    setAlertFeedback({ type: 'info', text: 'Verificando Asaas e disparando alertas via Evolution API...' });
+    try {
+      // Pequeno delay para garantir que o upsert da config chegou ao Supabase
+      await new Promise(r => setTimeout(r, 400));
+      const res = await fetch('/api/fiscal/run-whatsapp-alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || `Erro HTTP ${res.status}`);
+      }
+      setAlertFeedback({ type: 'success', text: `✓ ${data.message}` });
+    } catch (err) {
+      setAlertFeedback({ type: 'error', text: `Falha ao disparar alerta: ${err.message}` });
+    } finally {
+      setIsTestingAlerts(false);
+    }
+  };
+
+  const handleCancelSubscriptionAction = (sub, e) => {
+    if (e) e.stopPropagation();
+    const confirmCancel = window.confirm(
+      `Confirmar que a assinatura de "${sub.customerName}" foi cancelada / não será renovada?\n\n` +
+      `Isso vai removê-la dos alertas de renovação, parar notificações de WhatsApp e retirar da projeção futura.`
+    );
+    if (!confirmCancel) return;
+
+    const alsoInactive = window.confirm(
+      `Deseja também marcar "${sub.customerName}" como cliente INATIVO no cadastro de Clientes?`
+    );
+    if (onMarkSubCancelled) {
+      onMarkSubCancelled(sub.id, alsoInactive, sub.customerCnpj, sub.customerName);
+    }
+  };
 
   const overdueCountActive = (activePeriodData.items || []).filter(i => i.status === 'OVERDUE').length;
   const receivedPct = activePeriodData.grossTotal > 0
@@ -990,6 +1126,24 @@ export default function FinancialFlow({
 
         <div className="flex flex-wrap items-center gap-2">
           <PrivacyToggle />
+
+          <button
+            type="button"
+            onClick={() => {
+              setAlertFeedback(null);
+              setIsAlertsModalOpen(true);
+            }}
+            className={`flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold shadow-xs transition-colors cursor-pointer border ${
+              whatsappAlertsConfig?.enabled
+                ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                : 'bg-white hover:bg-gray-50 text-gray-700 border-gray-200'
+            }`}
+            title="Configurar notificações automáticas de atrasos e renovações pelo WhatsApp"
+          >
+            <MessageCircle size={14} className={whatsappAlertsConfig?.enabled ? 'text-emerald-600' : 'text-gray-500'} />
+            <span>Alertas WhatsApp</span>
+            {whatsappAlertsConfig?.enabled && <span className="w-2 h-2 rounded-full bg-emerald-500"></span>}
+          </button>
 
           <button
             type="button"
@@ -1048,29 +1202,53 @@ export default function FinancialFlow({
           </div>
 
           {periodFilter === 'select_month' && (
-            <input
-              type="month"
-              value={selectedMonth}
-              onChange={(e) => setSelectedMonth(e.target.value)}
-              className="bg-gray-50 border border-gray-200 rounded-xl px-3 py-1.5 text-xs font-bold text-gray-800 focus:outline-none focus:border-gray-900"
-            />
+            <div className="flex items-center gap-1.5 bg-gray-50 border border-gray-200 rounded-xl px-3 py-1.5 text-xs">
+              <Calendar size={13} className="text-gray-500 shrink-0" />
+              <select
+                value={selectedMonth}
+                onChange={(e) => setSelectedMonth(e.target.value)}
+                className="bg-transparent font-bold text-gray-800 focus:outline-none cursor-pointer"
+              >
+                {selectableMonthsList.map(ym => (
+                  <option key={ym} value={ym}>{formatMonthLabelPT(ym)}</option>
+                ))}
+              </select>
+            </div>
           )}
 
           {periodFilter === 'custom_range' && (
-            <div className="flex items-center gap-2 text-xs">
-              <input
-                type="month"
-                value={customStartMonth}
-                onChange={(e) => setCustomStartMonth(e.target.value)}
-                className="bg-gray-50 border border-gray-200 rounded-xl px-2.5 py-1.5 text-xs font-bold text-gray-800 focus:outline-none focus:border-gray-900"
-              />
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="flex items-center gap-1.5 bg-gray-50 border border-gray-200 rounded-xl px-2.5 py-1">
+                <Calendar size={13} className="text-gray-500 shrink-0" />
+                <input
+                  type="date"
+                  value={customStartDate}
+                  onChange={(e) => setCustomStartDate(e.target.value)}
+                  className="bg-transparent text-xs font-bold text-gray-800 focus:outline-none cursor-pointer"
+                  title="Data inicial"
+                />
+              </div>
               <span className="text-gray-400 font-bold">até</span>
-              <input
-                type="month"
-                value={customEndMonth}
-                onChange={(e) => setCustomEndMonth(e.target.value)}
-                className="bg-gray-50 border border-gray-200 rounded-xl px-2.5 py-1.5 text-xs font-bold text-gray-800 focus:outline-none focus:border-gray-900"
-              />
+              <div className="flex items-center gap-1.5 bg-gray-50 border border-gray-200 rounded-xl px-2.5 py-1">
+                <Calendar size={13} className="text-gray-500 shrink-0" />
+                <input
+                  type="date"
+                  value={customEndDate}
+                  onChange={(e) => setCustomEndDate(e.target.value)}
+                  className="bg-transparent text-xs font-bold text-gray-800 focus:outline-none cursor-pointer"
+                  title="Data final"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomStartDate(`${currentYear}-01-01`);
+                  setCustomEndDate(`${currentYear}-12-31`);
+                }}
+                className="px-2.5 py-1 bg-yellow-50 hover:bg-yellow-100 text-yellow-900 border border-yellow-200 rounded-lg text-[11px] font-bold cursor-pointer"
+              >
+                Ano {currentYear}
+              </button>
             </div>
           )}
         </div>
@@ -1177,22 +1355,27 @@ export default function FinancialFlow({
           {expiringSoonList.length > 0 && (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
               {expiringSoonList.map(sub => (
-                <button
+                <div
                   key={sub.id}
-                  type="button"
                   onClick={() => handleOpenRenewalModal(sub)}
-                  className="flex items-center justify-between gap-2 bg-white hover:bg-yellow-50/70 border border-amber-200 hover:border-yellow-500 rounded-xl p-3 text-left transition-all cursor-pointer shadow-2xs"
+                  className={`flex items-center justify-between gap-2 bg-white hover:bg-yellow-50/70 border rounded-xl p-3 text-left transition-all cursor-pointer shadow-2xs ${
+                    sub.daysUntilEnd < 0 ? 'border-red-300 bg-red-50/30' : 'border-amber-200 hover:border-yellow-500'
+                  }`}
                   title="Clique para abrir o assistente de renovação e reajuste IPCA"
                 >
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-gray-950 truncate privacy-client">{sub.customerName}</div>
                     <div className="text-[11px] text-gray-600 truncate">{sub.description}</div>
-                    <div className="flex items-center gap-1.5 mt-1 text-[10px]">
+                    <div className="flex items-center gap-1.5 mt-1 text-[10px] flex-wrap">
                       <span className={`font-bold px-1.5 py-0.5 rounded ${
-                        sub.daysUntilEnd <= 7 ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-900'
+                        sub.daysUntilEnd < 0
+                          ? 'bg-red-600 text-white'
+                          : sub.daysUntilEnd <= 7
+                            ? 'bg-red-100 text-red-800'
+                            : 'bg-amber-100 text-amber-900'
                       }`}>
                         {sub.daysUntilEnd < 0
-                          ? `Encerrou há ${Math.abs(sub.daysUntilEnd)}d`
+                          ? `Vencida há ${Math.abs(sub.daysUntilEnd)}d`
                           : sub.daysUntilEnd === 0
                             ? 'Vence hoje'
                             : `Vence em ${sub.daysUntilEnd}d`}
@@ -1200,23 +1383,44 @@ export default function FinancialFlow({
                       <span className="text-gray-500">Fim: {formatDateBr(sub.endDateRef)}</span>
                     </div>
                   </div>
-                  <div className="text-right shrink-0">
+                  <div className="flex flex-col items-end gap-1 shrink-0">
                     <div className="text-xs font-black text-gray-900 privacy-money">{formatCurrency(sub.value)}</div>
-                    <span className="text-[10px] text-yellow-700 font-extrabold inline-flex items-center gap-0.5 mt-0.5 bg-yellow-100 px-1.5 py-0.5 rounded">
-                      Renovar <ChevronRight size={11} />
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <span className="text-[10px] text-yellow-800 font-extrabold inline-flex items-center gap-0.5 bg-yellow-100 px-1.5 py-0.5 rounded">
+                        Renovar <ChevronRight size={11} />
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => handleCancelSubscriptionAction(sub, e)}
+                        className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                        title="Marcar como cancelada / não renovou"
+                      >
+                        <Ban size={12} />
+                      </button>
+                    </div>
                   </div>
-                </button>
+                </div>
               ))}
             </div>
           )}
         </div>
       )}
 
-      {/* 4 KPI Cards DRE do Período (Faturamento Bruto, Custos, Lucro Líquido + %, Recebido/Atrasos) */}
+      {/* 4 KPI Cards DRE Clicáveis (ao clicar filtram os resultados abaixo do gráfico) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-xs flex flex-col gap-1.5">
-          <div className="flex justify-between items-center text-gray-400">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveSubTab('month');
+            setStatusFilter('all');
+            scrollToDetails();
+          }}
+          className={`text-left bg-white border rounded-2xl p-5 shadow-xs flex flex-col gap-1.5 transition-all cursor-pointer hover:border-yellow-400 hover:shadow-sm ${
+            activeSubTab === 'month' && statusFilter === 'all' ? 'border-yellow-400 ring-1 ring-yellow-400/50' : 'border-gray-200'
+          }`}
+          title="Clique para filtrar todas as receitas do período abaixo"
+        >
+          <div className="flex justify-between items-center text-gray-400 w-full">
             <span className="text-[11px] font-bold uppercase tracking-wider">Faturamento Bruto</span>
             <div className="p-1.5 bg-yellow-50 text-yellow-700 rounded-lg border border-yellow-100">
               <TrendingUp size={15} />
@@ -1226,12 +1430,22 @@ export default function FinancialFlow({
             {formatCurrency(activePeriodData.grossTotal)}
           </span>
           <span className="text-[10px] text-gray-500 font-semibold privacy-money">
-            MRR Ativo: <strong className="text-gray-800">{formatCurrency(mrrTotal)}</strong>/mês
+            MRR Ativo: <strong className="text-gray-800">{formatCurrency(mrrTotal)}</strong>/mês • Ver receitas ↓
           </span>
-        </div>
+        </button>
 
-        <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-xs flex flex-col gap-1.5">
-          <div className="flex justify-between items-center text-gray-400">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveSubTab('expenses');
+            scrollToDetails();
+          }}
+          className={`text-left bg-white border rounded-2xl p-5 shadow-xs flex flex-col gap-1.5 transition-all cursor-pointer hover:border-red-300 hover:shadow-sm ${
+            activeSubTab === 'expenses' ? 'border-red-400 ring-1 ring-red-400/40' : 'border-gray-200'
+          }`}
+          title="Clique para ver os custos e despesas do período abaixo"
+        >
+          <div className="flex justify-between items-center text-gray-400 w-full">
             <span className="text-[11px] font-bold uppercase tracking-wider">Custos / Gastos</span>
             <div className="p-1.5 bg-red-50 text-red-600 rounded-lg border border-red-100">
               <TrendingDown size={15} />
@@ -1244,16 +1458,26 @@ export default function FinancialFlow({
             Fixos/Pontuais: <strong>{formatCurrency(activePeriodData.expensesManual)}</strong>
             {activePeriodData.expensesFreelancers > 0 && ` • Freelas: ${formatCurrency(activePeriodData.expensesFreelancers)}`}
           </span>
-        </div>
+        </button>
 
-        <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-xs flex flex-col gap-1.5">
-          <div className="flex justify-between items-center text-gray-400">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveSubTab('dre');
+            scrollToDetails();
+          }}
+          className={`text-left bg-white border rounded-2xl p-5 shadow-xs flex flex-col gap-1.5 transition-all cursor-pointer hover:border-emerald-400 hover:shadow-sm ${
+            activeSubTab === 'dre' ? 'border-emerald-500 ring-1 ring-emerald-500/40' : 'border-gray-200'
+          }`}
+          title="Clique para abrir o resumo detalhado de Faturamento Líquido (DRE) abaixo"
+        >
+          <div className="flex justify-between items-center text-gray-400 w-full">
             <span className="text-[11px] font-bold uppercase tracking-wider">Faturamento Líquido</span>
             <div className="p-1.5 bg-emerald-50 text-emerald-700 rounded-lg border border-emerald-100">
               <Percent size={15} />
             </div>
           </div>
-          <div className="flex items-baseline gap-2">
+          <div className="flex items-baseline gap-2 flex-wrap">
             <span className={`text-xl font-black font-title privacy-money ${activePeriodData.netProfit >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
               {formatCurrency(activePeriodData.netProfit)}
             </span>
@@ -1268,18 +1492,31 @@ export default function FinancialFlow({
             </span>
           </div>
           <span className="text-[10px] text-gray-500 font-semibold">
-            Margem líquida sobre o bruto do período
+            Clique para ver o DRE do período ↓
           </span>
-        </div>
+        </button>
 
-        <div className="bg-white border border-gray-200 rounded-2xl p-5 shadow-xs flex flex-col gap-1.5">
-          <div className="flex justify-between items-center text-gray-400">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveSubTab('month');
+            setStatusFilter(activePeriodData.overdue > 0 ? 'overdue' : 'received');
+            scrollToDetails();
+          }}
+          className={`text-left bg-white border rounded-2xl p-5 shadow-xs flex flex-col gap-1.5 transition-all cursor-pointer hover:border-green-400 hover:shadow-sm ${
+            activeSubTab === 'month' && (statusFilter === 'overdue' || statusFilter === 'received')
+              ? 'border-green-500 ring-1 ring-green-500/40'
+              : 'border-gray-200'
+          }`}
+          title={activePeriodData.overdue > 0 ? 'Clique para filtrar faturas em atraso abaixo' : 'Clique para filtrar faturas recebidas abaixo'}
+        >
+          <div className="flex justify-between items-center text-gray-400 w-full">
             <span className="text-[11px] font-bold uppercase tracking-wider">Recebido & Atrasos</span>
             <div className="p-1.5 bg-green-50 text-green-700 rounded-lg border border-green-100">
               <CheckCircle2 size={15} />
             </div>
           </div>
-          <div className="flex items-baseline justify-between gap-2">
+          <div className="flex items-baseline justify-between gap-2 w-full">
             <span className="text-xl font-black font-title text-green-700 privacy-money">
               {formatCurrency(activePeriodData.received)}
             </span>
@@ -1288,13 +1525,13 @@ export default function FinancialFlow({
           <span className="text-[10px] font-semibold text-gray-500 privacy-money">
             {activePeriodData.overdue > 0 ? (
               <span className="text-red-600 font-bold">
-                Em atraso: {formatCurrency(activePeriodData.overdue)} ({overdueCountActive})
+                Em atraso: {formatCurrency(activePeriodData.overdue)} ({overdueCountActive}) • Ver ↓
               </span>
             ) : (
               `A receber/proj.: ${formatCurrency(activePeriodData.pending + activePeriodData.projected + activePeriodData.extra)}`
             )}
           </span>
-        </div>
+        </button>
       </div>
 
       {/* Gráfico de Linhas Mês a Mês (3 meses atrás + 6 ou 12 meses à frente) */}
@@ -1305,7 +1542,7 @@ export default function FinancialFlow({
               Projeção de Faturamento & Lucro Mês a Mês (3m atrás • +{futureHorizon}m à frente)
             </h3>
             <p className="text-xs text-gray-500">
-              Considera todas as assinaturas ativas (incluindo renovações presumidas, salvo se removidas) — clique em qualquer mês para filtrar.
+              Clique em qualquer ponto do gráfico para abrir o resumo completo daquele mês (sem oscilação).
             </p>
           </div>
 
@@ -1335,19 +1572,7 @@ export default function FinancialFlow({
           </div>
         </div>
 
-        {/* Tooltip fixo superior no hover */}
-        {hoveredPoint && (
-          <div className="flex flex-wrap items-center justify-between gap-2 bg-gray-950 text-white rounded-xl px-4 py-2.5 text-xs animate-in fade-in-0">
-            <span className="font-bold text-yellow-400">{hoveredPoint.label}</span>
-            <div className="flex flex-wrap items-center gap-4 privacy-money">
-              <span>Bruto: <strong className="text-yellow-300">{formatCurrency(hoveredPoint.grossTotal)}</strong></span>
-              <span>Custos: <strong className="text-red-300">{formatCurrency(hoveredPoint.expensesTotal)}</strong></span>
-              <span>Líquido: <strong className="text-emerald-300">{formatCurrency(hoveredPoint.netProfit)}</strong> ({hoveredPoint.profitMargin.toFixed(1).replace('.', ',')}%)</span>
-            </div>
-          </div>
-        )}
-
-        {/* SVG Line Chart */}
+        {/* SVG Line Chart (sem barra dinâmica no hover para evitar qualquer oscilação de layout) */}
         <div className="w-full overflow-x-auto">
           <svg
             viewBox={`0 0 ${lineChartGeometry.W} ${lineChartGeometry.H}`}
@@ -1432,22 +1657,16 @@ export default function FinancialFlow({
               />
             )}
 
-            {/* Pontos interativos + Rótulos do Eixo X */}
+            {/* Pontos interativos + Rótulos do Eixo X (clique abre popup sem oscilação) */}
             {lineChartGeometry.points.map(p => {
               const isSelected = activePeriodMonths.includes(p.monthKey);
-              const isHovered = hoveredMonthKey === p.monthKey;
               const isCurrent = p.monthKey === currentMonthKey;
 
               return (
                 <g
                   key={p.monthKey}
                   className="cursor-pointer"
-                  onMouseEnter={() => setHoveredMonthKey(p.monthKey)}
-                  onMouseLeave={() => setHoveredMonthKey(null)}
-                  onClick={() => {
-                    setPeriodFilter('select_month');
-                    setSelectedMonth(p.monthKey);
-                  }}
+                  onClick={() => setChartMonthModalData(p)}
                 >
                   {/* Área invisível clicável ampla */}
                   <rect
@@ -1462,7 +1681,7 @@ export default function FinancialFlow({
                   <circle
                     cx={p.x}
                     cy={p.yExpenses}
-                    r={isHovered ? 4.5 : 3}
+                    r={3.5}
                     fill="#ffffff"
                     stroke="#ef4444"
                     strokeWidth="2"
@@ -1472,7 +1691,7 @@ export default function FinancialFlow({
                   <circle
                     cx={p.x}
                     cy={p.yNet}
-                    r={isHovered ? 5 : 3.5}
+                    r={4}
                     fill="#ffffff"
                     stroke="#059669"
                     strokeWidth="2.2"
@@ -1482,7 +1701,7 @@ export default function FinancialFlow({
                   <circle
                     cx={p.x}
                     cy={p.yGross}
-                    r={isSelected || isHovered ? 6 : 4.5}
+                    r={isSelected ? 6 : 4.5}
                     fill={isSelected ? '#eab308' : '#ffffff'}
                     stroke="#ca8a04"
                     strokeWidth="2.5"
@@ -1533,8 +1752,8 @@ export default function FinancialFlow({
         </div>
       </div>
 
-      {/* Painel de Detalhamento (Abas: Período | Assinaturas Ativas | Custos & Despesas) */}
-      <div className="bg-white border border-gray-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
+      {/* Painel de Detalhamento (Abas: Receitas | Assinaturas | Custos & Despesas | DRE Líquido) */}
+      <div ref={detailsSectionRef} className="bg-white border border-gray-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-gray-100 pb-4">
           <div className="inline-flex flex-wrap bg-gray-100 p-1 rounded-xl text-xs font-bold">
             <button
@@ -1566,6 +1785,16 @@ export default function FinancialFlow({
             >
               <Receipt size={13} />
               <span>Custos & Despesas ({expenses.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('dre')}
+              className={`px-3.5 py-1.5 rounded-lg cursor-pointer transition-all flex items-center gap-1.5 ${
+                activeSubTab === 'dre' ? 'bg-white text-gray-950 shadow-2xs' : 'text-gray-500 hover:text-gray-900'
+              }`}
+            >
+              <Percent size={13} />
+              <span>Resumo Líquido (DRE)</span>
             </button>
           </div>
 
@@ -1957,7 +2186,288 @@ export default function FinancialFlow({
             )}
           </div>
         )}
+
+        {/* ABA 4: Resumo Líquido (DRE do Período Filtrado) */}
+        {activeSubTab === 'dre' && (
+          <div className="flex flex-col gap-4 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="bg-gray-50/80 border border-gray-200 rounded-xl p-4 flex flex-col gap-2">
+                <h4 className="font-bold text-gray-900 uppercase tracking-wider text-[11px]">Composição do Faturamento Bruto</h4>
+                <div className="flex justify-between py-1 border-b border-gray-200/70">
+                  <span className="text-gray-600">Recebido no Asaas:</span>
+                  <strong className="text-emerald-700 privacy-money">{formatCurrency(activePeriodData.received)}</strong>
+                </div>
+                <div className="flex justify-between py-1 border-b border-gray-200/70">
+                  <span className="text-gray-600">A Receber (Cobranças emitidas):</span>
+                  <strong className="text-amber-700 privacy-money">{formatCurrency(activePeriodData.pending)}</strong>
+                </div>
+                <div className="flex justify-between py-1 border-b border-gray-200/70">
+                  <span className="text-gray-600">Projeção de Assinaturas Futuras:</span>
+                  <strong className="text-indigo-700 privacy-money">{formatCurrency(activePeriodData.projected)}</strong>
+                </div>
+                <div className="flex justify-between py-1 border-b border-gray-200/70">
+                  <span className="text-gray-600">Receitas Extras / Fixas fora do Asaas:</span>
+                  <strong className="text-emerald-700 privacy-money">{formatCurrency(activePeriodData.extra)}</strong>
+                </div>
+                <div className="flex justify-between py-1 border-b border-gray-200/70">
+                  <span className="text-gray-600">Em Atraso (Overdue):</span>
+                  <strong className="text-red-600 privacy-money">{formatCurrency(activePeriodData.overdue)}</strong>
+                </div>
+                <div className="flex justify-between pt-2 text-sm font-black text-gray-950">
+                  <span>(=) Faturamento Bruto Total:</span>
+                  <span className="privacy-money">{formatCurrency(activePeriodData.grossTotal)}</span>
+                </div>
+              </div>
+
+              <div className="bg-gray-50/80 border border-gray-200 rounded-xl p-4 flex flex-col gap-2">
+                <h4 className="font-bold text-gray-900 uppercase tracking-wider text-[11px]">Custos & Resultado Líquido</h4>
+                <div className="flex justify-between py-1 border-b border-gray-200/70">
+                  <span className="text-gray-600">(-) Custos Fixos & Pontuais:</span>
+                  <strong className="text-red-600 privacy-money">- {formatCurrency(activePeriodData.expensesManual)}</strong>
+                </div>
+                <div className="flex justify-between py-1 border-b border-gray-200/70">
+                  <span className="text-gray-600">(-) Pagamentos de Freelancers:</span>
+                  <strong className="text-red-600 privacy-money">- {formatCurrency(activePeriodData.expensesFreelancers)}</strong>
+                </div>
+                <div className="flex justify-between py-1 border-b border-gray-200/70 font-bold">
+                  <span className="text-gray-700">Total de Custos / Gastos:</span>
+                  <strong className="text-red-700 privacy-money">- {formatCurrency(activePeriodData.expensesTotal)}</strong>
+                </div>
+                <div className="flex justify-between pt-3 text-base font-black">
+                  <span className="text-gray-900">(=) Lucro Líquido do Período:</span>
+                  <span className={`privacy-money ${activePeriodData.netProfit >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
+                    {formatCurrency(activePeriodData.netProfit)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-xs font-bold text-gray-600">
+                  <span>Margem de Lucro (%):</span>
+                  <span className="text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                    {activePeriodData.profitMargin.toFixed(1).replace('.', ',')}%
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* POPUP DE DETALHES DO MÊS (ao clicar em qualquer ponto do gráfico de linhas) */}
+      {chartMonthModalData && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setChartMonthModalData(null)}
+        >
+          <div
+            className="bg-white border border-gray-200 rounded-2xl p-6 max-w-md w-full shadow-2xl flex flex-col gap-4 animate-in fade-in-0 zoom-in-95"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <div>
+                <h3 className="font-title text-base font-bold text-gray-950">{chartMonthModalData.label}</h3>
+                <p className="text-xs text-gray-500">Resumo financeiro detalhado do mês selecionado</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setChartMonthModalData(null)}
+                className="text-gray-400 hover:text-gray-900 p-1 rounded-lg hover:bg-gray-100 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-2 text-xs">
+              <div className="flex justify-between py-1.5 border-b border-gray-100">
+                <span className="text-gray-600 font-semibold">Faturamento Bruto Total:</span>
+                <strong className="text-sm font-black text-yellow-700 privacy-money">{formatCurrency(chartMonthModalData.grossTotal)}</strong>
+              </div>
+              <div className="flex justify-between py-1 text-gray-600">
+                <span>• Já Recebido:</span>
+                <strong className="text-emerald-700 privacy-money">{formatCurrency(chartMonthModalData.received)}</strong>
+              </div>
+              <div className="flex justify-between py-1 text-gray-600">
+                <span>• A Receber (Emitido):</span>
+                <strong className="text-amber-700 privacy-money">{formatCurrency(chartMonthModalData.pending)}</strong>
+              </div>
+              <div className="flex justify-between py-1 text-gray-600">
+                <span>• Projeção de Assinaturas:</span>
+                <strong className="text-indigo-700 privacy-money">{formatCurrency(chartMonthModalData.projected)}</strong>
+              </div>
+              {chartMonthModalData.extra > 0 && (
+                <div className="flex justify-between py-1 text-gray-600">
+                  <span>• Receitas Extras / Fixas fora Asaas:</span>
+                  <strong className="text-emerald-700 privacy-money">{formatCurrency(chartMonthModalData.extra)}</strong>
+                </div>
+              )}
+              {chartMonthModalData.overdue > 0 && (
+                <div className="flex justify-between py-1 text-red-600 font-bold">
+                  <span>• Em Atraso (Overdue):</span>
+                  <strong className="privacy-money">{formatCurrency(chartMonthModalData.overdue)}</strong>
+                </div>
+              )}
+              <div className="flex justify-between py-1.5 border-t border-gray-100 mt-1">
+                <span className="text-gray-600 font-semibold">Custos / Despesas:</span>
+                <strong className="text-red-600 privacy-money">- {formatCurrency(chartMonthModalData.expensesTotal)}</strong>
+              </div>
+              <div className="flex justify-between py-2 border-t-2 border-gray-200 text-sm font-black">
+                <span className="text-gray-900">Faturamento Líquido:</span>
+                <span className={`privacy-money ${chartMonthModalData.netProfit >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
+                  {formatCurrency(chartMonthModalData.netProfit)} ({chartMonthModalData.profitMargin.toFixed(1).replace('.', ',')}%)
+                </span>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-gray-100 pt-3">
+              <button
+                type="button"
+                onClick={() => setChartMonthModalData(null)}
+                className="px-3.5 py-2 border border-gray-200 text-gray-700 hover:bg-gray-50 rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                Fechar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPeriodFilter('select_month');
+                  setSelectedMonth(chartMonthModalData.monthKey);
+                  setActiveSubTab('month');
+                  setChartMonthModalData(null);
+                  scrollToDetails();
+                }}
+                className="px-4 py-2 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-lg text-xs font-bold cursor-pointer"
+              >
+                Filtrar e Ver Lista do Mês
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL DE ALERTAS AUTOMÁTICOS WHATSAPP (Atrasos + Régua de Renovação) */}
+      {isAlertsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => setIsAlertsModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-gray-200 rounded-2xl p-6 max-w-lg w-full shadow-2xl flex flex-col gap-4 animate-in fade-in-0 zoom-in-95 my-8"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between border-b border-gray-100 pb-3">
+              <div>
+                <h3 className="font-title text-base font-bold text-gray-950 flex items-center gap-2">
+                  <MessageCircle size={17} className="text-emerald-600" />
+                  <span>Alertas Financeiros no WhatsApp</span>
+                </h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Disparados automaticamente 1x por dia (09h) usando sua Evolution API já configurada.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsAlertsModalOpen(false)}
+                className="text-gray-400 hover:text-gray-900 p-1 rounded-lg hover:bg-gray-100 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveAlertsModal} className="flex flex-col gap-3.5 text-xs">
+              <div className="flex items-center gap-2 bg-emerald-50/70 border border-emerald-200 rounded-xl p-3">
+                <input
+                  id="wa-alerts-enabled"
+                  type="checkbox"
+                  checked={alertEnabled}
+                  onChange={(e) => setAlertEnabled(e.target.checked)}
+                  className="w-4 h-4 accent-emerald-600 rounded cursor-pointer"
+                />
+                <label htmlFor="wa-alerts-enabled" className="font-bold text-emerald-950 cursor-pointer">
+                  Ativar notificações diárias automáticas no WhatsApp
+                </label>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="wa-alerts-phone" className="font-semibold text-gray-700">
+                  Seu WhatsApp de Destino (com DDD)
+                </label>
+                <input
+                  id="wa-alerts-phone"
+                  type="text"
+                  value={alertPhone}
+                  onChange={(e) => setAlertPhone(e.target.value)}
+                  placeholder="Ex: (19) 99630-7776"
+                  className="border border-gray-200 rounded-lg p-2.5 bg-white font-mono focus:outline-none focus:border-emerald-500"
+                  required
+                />
+              </div>
+
+              <div className="flex flex-col gap-2 bg-gray-50 border border-gray-200 rounded-xl p-3.5">
+                <span className="font-bold text-gray-800">Regras de Notificação:</span>
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={alertOverdue}
+                    onChange={(e) => setAlertOverdue(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-600 rounded mt-0.5 cursor-pointer"
+                  />
+                  <span className="text-gray-700">
+                    <strong>Clientes com faturas vencidas / não pagas (OVERDUE):</strong> envia resumo diário enquanto houver cobranças em atraso no Asaas.
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={alertRenewals}
+                    onChange={(e) => setAlertRenewals(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-600 rounded mt-0.5 cursor-pointer"
+                  />
+                  <span className="text-gray-700">
+                    <strong>Régua de Renovação de Assinaturas:</strong> avisa faltando <strong>30, 15, 7, 5, 3, 2, 1 dia</strong> e após vencida em <strong>1, 3 e 5 dias</strong>. Para automaticamente quando o cliente tiver nova assinatura cadastrada ou for marcado como cancelado.
+                  </span>
+                </label>
+              </div>
+
+              {alertFeedback && (
+                <div className={`p-3 rounded-lg text-xs font-semibold ${
+                  alertFeedback.type === 'success'
+                    ? 'bg-emerald-50 text-emerald-900 border border-emerald-200'
+                    : alertFeedback.type === 'info'
+                      ? 'bg-blue-50 text-blue-900 border border-blue-200'
+                      : 'bg-red-50 text-red-800 border border-red-200'
+                }`}>
+                  {alertFeedback.text}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-3">
+                <button
+                  type="button"
+                  disabled={isTestingAlerts}
+                  onClick={handleRunWhatsappAlertsNow}
+                  className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {isTestingAlerts ? 'Disparando...' : 'Testar / Disparar Agora'}
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsAlertsModalOpen(false)}
+                    className="px-3.5 py-2 border border-gray-200 text-gray-700 hover:bg-gray-50 rounded-lg text-xs font-semibold cursor-pointer"
+                  >
+                    Fechar
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-gray-900 hover:bg-black text-white rounded-lg text-xs font-bold cursor-pointer"
+                  >
+                    Salvar Regras
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* MODAL 1: Renovação de Contrato / Assinatura com IPCA 12m */}
       {renewingSub && (

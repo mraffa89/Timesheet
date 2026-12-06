@@ -3,6 +3,18 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.9.0',
+    date: '06/12/2026',
+    title: 'Alertas WhatsApp (Atrasos & Régua Renovação), Histórico Anual Asaas e Melhorias no Financeiro',
+    changes: [
+      'Ampliação da sincronização do Asaas para últimos 14 meses (até 3.000 cobranças), corrigindo a soma anual completa no filtro de período.',
+      'Notificações automáticas via WhatsApp (Evolution API) rodando diariamente às 09h: faturas vencidas (OVERDUE) e régua de renovação (30, 15, 7, 5, 3, 2, 1 dia e vencidas há 1, 3 e 5 dias), parando automaticamente ao renovar ou cancelar.',
+      'Detecção de assinaturas vencidas não renovadas com botão para marcar como "Cancelada / Não renovou" (e opcionalmente inativar o cliente).',
+      'Cards KPI clicáveis filtrando automaticamente Receitas, Custos, DRE Líquido ou Atrasos abaixo do gráfico.',
+      'Calendários nativos (Data Início / Data Fim) no Período Personalizado + botão rápido do Ano atual, e correção da oscilação do gráfico de linhas (agora abre popup limpo ao clicar em qualquer mês).'
+    ]
+  },
+  {
     version: '1.8.1',
     date: '06/12/2026',
     title: 'Receitas Fixas Recorrentes Contínuas (Fora do Asaas)',

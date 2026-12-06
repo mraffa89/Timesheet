@@ -1249,7 +1249,7 @@ export function advanceDateByAsaasCycle(isoDate, cycle = 'MONTHLY', steps = 1) {
  * - Assinaturas Ativas (com cálculo exato de parcelas restantes e data final para alertas de renovação)
  * - Cobranças emitidas (recebidas, pendentes e vencidas) no intervalo de meses passado + futuro
  */
-export async function fetchAsaasFinancialSnapshot({ monthsPast = 3, monthsFuture = 12 } = {}) {
+export async function fetchAsaasFinancialSnapshot({ monthsPast = 14, monthsFuture = 12 } = {}) {
   const token = (localStorage.getItem('raffa_asaas_token') || '').trim();
   const env = (localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
 
@@ -1263,7 +1263,7 @@ export async function fetchAsaasFinancialSnapshot({ monthsPast = 3, monthsFuture
     'Content-Type': 'application/json'
   };
 
-  const fetchPaginated = async (endpointBase, maxItems = 500) => {
+  const fetchPaginated = async (endpointBase, maxItems = 1000) => {
     const all = [];
     let offset = 0;
     const limit = 100;
@@ -1303,19 +1303,30 @@ export async function fetchAsaasFinancialSnapshot({ monthsPast = 3, monthsFuture
     return all;
   };
 
-  // Intervalo de datas para cobranças reais
+  // Intervalo amplo: últimos 14 meses (cobre o ano atual inteiro + margem) até +12 meses futuros
   const now = new Date();
   const startDateObj = new Date(now.getFullYear(), now.getMonth() - monthsPast, 1);
   const endDateObj = new Date(now.getFullYear(), now.getMonth() + monthsFuture + 1, 0);
   const startStr = `${startDateObj.getFullYear()}-${String(startDateObj.getMonth() + 1).padStart(2, '0')}-01`;
   const endStr = `${endDateObj.getFullYear()}-${String(endDateObj.getMonth() + 1).padStart(2, '0')}-${String(endDateObj.getDate()).padStart(2, '0')}`;
 
-  // 1. Busca em paralelo: clientes, assinaturas ativas e cobranças do período
-  const [customersRaw, subscriptionsRaw, paymentsRaw] = await Promise.all([
-    fetchPaginated('/customers', 500),
+  // 1. Busca em paralelo: clientes, assinaturas ativas, assinaturas encerradas/expiradas recentes e cobranças do período (até 3000)
+  const [customersRaw, activeSubsRaw, expiredSubsRaw, paymentsRaw] = await Promise.all([
+    fetchPaginated('/customers', 800),
     fetchPaginated('/subscriptions?status=ACTIVE', 500),
-    fetchPaginated(`/payments?dueDate[ge]=${startStr}&dueDate[le]=${endStr}`, 1000)
+    fetchPaginated('/subscriptions?status=EXPIRED', 200).catch(() => []),
+    fetchPaginated(`/payments?dueDate[ge]=${startStr}&dueDate[le]=${endStr}`, 3000)
   ]);
+
+  // Mantém assinaturas EXPIRED apenas se encerraram recentemente (últimos 60 dias) para alertar caso não tenham sido renovadas
+  const cutoffExpired = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 60);
+  const cutoffStr = `${cutoffExpired.getFullYear()}-${String(cutoffExpired.getMonth() + 1).padStart(2, '0')}-${String(cutoffExpired.getDate()).padStart(2, '0')}`;
+  const recentExpiredSubs = (expiredSubsRaw || []).filter(s => {
+    const ref = s.endDate || s.nextDueDate || '';
+    return ref && ref >= cutoffStr;
+  });
+
+  const subscriptionsRaw = [...activeSubsRaw, ...recentExpiredSubs];
 
   const customersMap = {};
   customersRaw.forEach(c => {
