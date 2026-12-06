@@ -1787,6 +1787,8 @@ function App() {
               entries={entries} 
               clients={clients} 
               extraRevenues={extraRevenues}
+              excludedProjectionSubs={excludedProjectionSubs}
+              cancelledSubs={cancelledSubs}
               onAddExtraRevenue={handleAddExtraRevenue}
               onUpdateExtraRevenue={handleUpdateExtraRevenue}
               onDeleteExtraRevenue={handleDeleteExtraRevenue}

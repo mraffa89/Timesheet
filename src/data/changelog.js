@@ -3,6 +3,15 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.9.2',
+    date: '06/12/2026',
+    title: 'Paridade Exata de Faturamento entre Dashboard e Financeiro',
+    changes: [
+      'Card "Faturamento do Período" do Dashboard agora usa o mesmo motor unificado do Financeiro (Asaas do mês + Projeções + Fixos fora do Asaas + Receitas Extras), batendo centavo por centavo entre as duas telas.',
+      'Mantida a análise de Rentabilidade por Cliente (Taxa Efetiva R$/h) por competência do Timesheet, com referência comparativa exibida no subtítulo do card.'
+    ]
+  },
+  {
     version: '1.9.1',
     date: '06/12/2026',
     title: 'Cruzamento Unificado Dashboard ↔ Financeiro e Filtro no Popup de Cliente',

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   Clock, 
   DollarSign, 
@@ -25,6 +25,8 @@ import {
 } from 'lucide-react';
 import ClientModal from './ClientModal';
 import PrivacyToggle from './PrivacyToggle';
+import { fetchAsaasFinancialSnapshot } from '../utils/asaasIntegration';
+import { computeFinancialMonthSummary, FINANCIAL_SNAPSHOT_CACHE_KEY } from '../utils/financialMetrics';
 
 const EXTRA_REVENUE_CATEGORIES = [
   'Fixo Recorrente (Fora do Asaas)',
@@ -86,6 +88,8 @@ export default function Dashboard({
   entries = [],
   clients = [],
   extraRevenues = [],
+  excludedProjectionSubs = [],
+  cancelledSubs = [],
   onAddExtraRevenue,
   onUpdateExtraRevenue,
   onDeleteExtraRevenue,
@@ -94,6 +98,33 @@ export default function Dashboard({
   onDeleteClient,
   onMergeClients
 }) {
+  // Snapshot financeiro compartilhado com a aba Financeiro (garante paridade exata no card de Faturamento)
+  const [financialSnapshot, setFinancialSnapshot] = useState(() => {
+    try {
+      const saved = localStorage.getItem(FINANCIAL_SNAPSHOT_CACHE_KEY);
+      return saved ? JSON.parse(saved) : null;
+    } catch (_) {
+      return null;
+    }
+  });
+
+  useEffect(() => {
+    const hasToken = !!(localStorage.getItem('raffa_asaas_token') || '').trim();
+    if (!hasToken) return;
+    if (financialSnapshot && (financialSnapshot.monthsPastLoaded || 0) >= 14) return;
+    let cancelled = false;
+    fetchAsaasFinancialSnapshot({ monthsPast: 14, monthsFuture: 12 })
+      .then(data => {
+        if (cancelled) return;
+        const stamped = { ...data, monthsPastLoaded: 14 };
+        setFinancialSnapshot(stamped);
+        try {
+          localStorage.setItem(FINANCIAL_SNAPSHOT_CACHE_KEY, JSON.stringify(stamped));
+        } catch (_) {}
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
   // 1. Filtro de Período exclusivo ('current_month', 'prev_month', 'select_month')
   const [periodFilter, setPeriodFilter] = useState('current_month');
   const [selectedMonth, setSelectedMonth] = useState(() => {
@@ -368,6 +399,19 @@ export default function Dashboard({
     const profitabilityData = [];
     const activeMonthKey = periodStart ? periodStart.slice(0, 7) : '';
 
+  // Faturamento unificado com o módulo Financeiro (Asaas do mês + Projeções + Fixos fora Asaas + Receitas Extras)
+  const unifiedFinancialBilling = useMemo(() => (
+    computeFinancialMonthSummary({
+      monthKey: activeMonthKey,
+      snapshot: financialSnapshot,
+      clients,
+      extraRevenues,
+      excludedProjectionSubs,
+      cancelledSubs,
+      includeExtraRevenues: true
+    })
+  ), [activeMonthKey, financialSnapshot, clients, extraRevenues, excludedProjectionSubs, cancelledSubs]);
+
     // Mapeia receitas extras vigentes no mês ativo por cliente
     const clientExtraRevenuesMap = {};
     (extraRevenues || []).forEach(rev => {
@@ -542,6 +586,19 @@ export default function Dashboard({
   }, [filteredEntries, clients, extraRevenues, periodStart, clientHistoricalStats, sortBy, sortOrder]);
 
   const activeMonthKey = periodStart ? periodStart.slice(0, 7) : '';
+
+  // Faturamento unificado com o módulo Financeiro (Asaas do mês + Projeções + Fixos fora Asaas + Receitas Extras)
+  const unifiedFinancialBilling = useMemo(() => (
+    computeFinancialMonthSummary({
+      monthKey: activeMonthKey,
+      snapshot: financialSnapshot,
+      clients,
+      extraRevenues,
+      excludedProjectionSubs,
+      cancelledSubs,
+      includeExtraRevenues: true
+    })
+  ), [activeMonthKey, financialSnapshot, clients, extraRevenues, excludedProjectionSubs, cancelledSubs]);
 
   const handleOpenExtraRevenueModal = (prefillClientId = '') => {
     setEditingRevenue(null);
@@ -887,16 +944,27 @@ export default function Dashboard({
             </div>
           </div>
           <div className="flex flex-col">
-            <span className="text-xl font-bold font-title text-gray-900 leading-none privacy-money">{formatCurrency(stats.estimatedBilling)}</span>
-            <span className="text-[10px] text-gray-400 font-semibold mt-1">
-              Sendo <strong className="text-yellow-600 privacy-money">{formatCurrency(stats.variableBilling)}</strong> jobs extras
-              {stats.extraRevenuesTotal > 0 && (
-                <> • <strong className="text-emerald-600 privacy-money">+{formatCurrency(stats.extraRevenuesTotal)}</strong> receitas extras</>
-              )}
+            <span className="text-xl font-bold font-title text-gray-900 leading-none privacy-money">
+              {formatCurrency(unifiedFinancialBilling.hasFinancialSnapshot ? unifiedFinancialBilling.grossTotal : stats.estimatedBilling)}
             </span>
+            {unifiedFinancialBilling.hasFinancialSnapshot ? (
+              <span className="text-[10px] text-gray-400 font-semibold mt-1">
+                Sincronizado com Financeiro (Asaas + Extras)
+                {Math.abs(unifiedFinancialBilling.grossTotal - stats.estimatedBilling) >= 0.01 && (
+                  <> • Competência: <strong className="text-gray-600 privacy-money">{formatCurrency(stats.estimatedBilling)}</strong></>
+                )}
+              </span>
+            ) : (
+              <span className="text-[10px] text-gray-400 font-semibold mt-1">
+                Sendo <strong className="text-yellow-600 privacy-money">{formatCurrency(stats.variableBilling)}</strong> jobs extras
+                {stats.extraRevenuesTotal > 0 && (
+                  <> • <strong className="text-emerald-600 privacy-money">+{formatCurrency(stats.extraRevenuesTotal)}</strong> receitas extras</>
+                )}
+              </span>
+            )}
           </div>
-          <span className="text-[10px] text-yellow-600 font-semibold cursor-pointer flex items-center gap-0.5 mt-1" onClick={() => onNavigateToTab('reports')}>
-            Ver faturas e relatórios <ArrowUpRight size={10} />
+          <span className="text-[10px] text-yellow-600 font-semibold cursor-pointer flex items-center gap-0.5 mt-1" onClick={() => onNavigateToTab(unifiedFinancialBilling.hasFinancialSnapshot ? 'financial' : 'reports')}>
+            {unifiedFinancialBilling.hasFinancialSnapshot ? 'Ver detalhamento no Financeiro' : 'Ver faturas e relatórios'} <ArrowUpRight size={10} />
           </span>
         </div>
 
