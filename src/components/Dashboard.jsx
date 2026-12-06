@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import ClientModal from './ClientModal';
 import PrivacyToggle from './PrivacyToggle';
+import ExtraRevenueModal, { DEFAULT_REVENUE_CATEGORIES } from './ExtraRevenueModal';
 import { fetchAsaasFinancialSnapshot } from '../utils/asaasIntegration';
 import { computeFinancialMonthSummary, FINANCIAL_SNAPSHOT_CACHE_KEY } from '../utils/financialMetrics';
 
@@ -88,6 +89,7 @@ export default function Dashboard({
   entries = [],
   clients = [],
   extraRevenues = [],
+  revenueCategories = DEFAULT_REVENUE_CATEGORIES,
   excludedProjectionSubs = [],
   cancelledSubs = [],
   onAddExtraRevenue,
@@ -145,25 +147,7 @@ export default function Dashboard({
 
   // 4. Modal de Receitas Extras / Adicionais por Cliente
   const [isExtraRevenueModalOpen, setIsExtraRevenueModalOpen] = useState(false);
-  const [editingRevenue, setEditingRevenue] = useState(null);
-  const [revListTab, setRevListTab] = useState('period'); // 'period' | 'all'
-  const [revClientId, setRevClientId] = useState('');
-  const [revDescription, setRevDescription] = useState('');
-  const [revCategory, setRevCategory] = useState(EXTRA_REVENUE_CATEGORIES[0]);
-  const [revAmount, setRevAmount] = useState('');
-  const [revStartMonth, setRevStartMonth] = useState(() => {
-    const today = new Date();
-    return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
-  });
-  const [revRecurrence, setRevRecurrence] = useState('once'); // 'monthly' | 'once' | 'period'
-  const [revEndMonth, setRevEndMonth] = useState('');
-  const [revMonthsCount, setRevMonthsCount] = useState('1');
-
-  const sortedClientsForSelect = useMemo(() => (
-    [...(clients || [])].sort((a, b) =>
-      (a.name || '').localeCompare(b.name || '', 'pt-BR', { sensitivity: 'base' })
-    )
-  ), [clients]);
+  const [extraRevPrefillClientId, setExtraRevPrefillClientId] = useState('');
 
   // Helper para normalizar formatos de datas para YYYY-MM-DD
   const normalizeDateStr = (dateStr) => {
@@ -399,19 +383,6 @@ export default function Dashboard({
     const profitabilityData = [];
     const activeMonthKey = periodStart ? periodStart.slice(0, 7) : '';
 
-  // Faturamento unificado com o módulo Financeiro (Asaas do mês + Projeções + Fixos fora Asaas + Receitas Extras)
-  const unifiedFinancialBilling = useMemo(() => (
-    computeFinancialMonthSummary({
-      monthKey: activeMonthKey,
-      snapshot: financialSnapshot,
-      clients,
-      extraRevenues,
-      excludedProjectionSubs,
-      cancelledSubs,
-      includeExtraRevenues: true
-    })
-  ), [activeMonthKey, financialSnapshot, clients, extraRevenues, excludedProjectionSubs, cancelledSubs]);
-
     // Mapeia receitas extras vigentes no mês ativo por cliente
     const clientExtraRevenuesMap = {};
     (extraRevenues || []).forEach(rev => {
@@ -601,94 +572,9 @@ export default function Dashboard({
   ), [activeMonthKey, financialSnapshot, clients, extraRevenues, excludedProjectionSubs, cancelledSubs]);
 
   const handleOpenExtraRevenueModal = (prefillClientId = '') => {
-    setEditingRevenue(null);
-    setRevClientId(prefillClientId || sortedClientsForSelect[0]?.id || '');
-    setRevDescription('');
-    setRevCategory(EXTRA_REVENUE_CATEGORIES[0]);
-    setRevAmount('');
-    setRevStartMonth(activeMonthKey || new Date().toISOString().slice(0, 7));
-    setRevRecurrence('monthly');
-    setRevEndMonth('');
-    setRevMonthsCount('3');
+    setExtraRevPrefillClientId(prefillClientId || '');
     setIsExtraRevenueModalOpen(true);
   };
-
-  const handleStartEditExtraRevenue = (rev) => {
-    setEditingRevenue(rev);
-    setRevClientId(rev.clientId || '');
-    setRevDescription(rev.description || '');
-    setRevCategory(rev.category || EXTRA_REVENUE_CATEGORIES[0]);
-    setRevAmount(rev.amount ? String(rev.amount).replace('.', ',') : '');
-    setRevStartMonth(rev.startMonth || activeMonthKey || new Date().toISOString().slice(0, 7));
-    const inferredRec = rev.recurrence || ((parseInt(rev.monthsCount, 10) || 1) > 1 ? 'period' : 'once');
-    setRevRecurrence(inferredRec);
-    setRevEndMonth(rev.endMonth || '');
-    setRevMonthsCount(String(rev.monthsCount || 1));
-  };
-
-  const handleSubmitExtraRevenue = (e) => {
-    e.preventDefault();
-    const parsedAmount = parseFloat(String(revAmount || '').replace(/\./g, '').replace(',', '.'));
-    const rawStr = String(revAmount || '').trim();
-    const finalAmount = rawStr.includes(',')
-      ? parsedAmount
-      : parseFloat(rawStr);
-
-    if (!revClientId) {
-      alert('Selecione um cliente.');
-      return;
-    }
-    if (!revDescription.trim()) {
-      alert('Informe uma descrição para a receita extra.');
-      return;
-    }
-    if (isNaN(finalAmount) || finalAmount <= 0) {
-      alert('Informe um valor válido maior que zero.');
-      return;
-    }
-    if (!revStartMonth) {
-      alert('Informe o mês de início.');
-      return;
-    }
-
-    const monthsNum = revRecurrence === 'period'
-      ? Math.max(1, Math.min(60, parseInt(revMonthsCount, 10) || 1))
-      : 1;
-    const payload = {
-      clientId: revClientId,
-      description: revDescription.trim(),
-      category: revCategory,
-      amount: Number(finalAmount.toFixed(2)),
-      recurrence: revRecurrence,
-      startMonth: revStartMonth,
-      endMonth: revRecurrence === 'monthly' ? (revEndMonth || '') : '',
-      monthsCount: monthsNum
-    };
-
-    if (editingRevenue && onUpdateExtraRevenue) {
-      onUpdateExtraRevenue({ ...editingRevenue, ...payload });
-    } else if (onAddExtraRevenue) {
-      onAddExtraRevenue(payload);
-    }
-
-    setEditingRevenue(null);
-    setRevDescription('');
-    setRevAmount('');
-    setRevEndMonth('');
-    setRevMonthsCount('3');
-  };
-
-  const visibleModalRevenues = useMemo(() => {
-    const list = (extraRevenues || []).map(rev => {
-      const match = getRevenueMatchForMonth(rev, activeMonthKey);
-      const clientName = (clients || []).find(c => c.id === rev.clientId)?.name || 'Cliente removido';
-      return { ...rev, clientName, activeMatch: match };
-    });
-    if (revListTab === 'period') {
-      return list.filter(r => !!r.activeMatch);
-    }
-    return list;
-  }, [extraRevenues, activeMonthKey, clients, revListTab]);
 
   const getProfitabilityStyles = (status) => {
     switch (status) {
@@ -1589,310 +1475,19 @@ export default function Dashboard({
       />
 
       {/* Modal de Receitas Extras / Adicionais por Cliente */}
-      {isExtraRevenueModalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
-          onClick={() => setIsExtraRevenueModalOpen(false)}
-        >
-          <div
-            className="bg-white border border-gray-200 rounded-2xl p-6 max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-2xl flex flex-col gap-5 animate-in fade-in-0 zoom-in-95 my-8"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
-              <div>
-                <h3 className="font-title text-base font-bold text-gray-900 flex items-center gap-2">
-                  <Sparkles size={17} className="text-yellow-600" />
-                  <span>Receitas Extras por Cliente</span>
-                </h3>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  Lance dividendos, assessorias comerciais, projetos fechados ou bônus para compor o faturamento e o retorno real (R$/h) no Dashboard.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsExtraRevenueModalOpen(false)}
-                className="text-gray-400 hover:text-gray-900 p-1 rounded-lg hover:bg-gray-100 cursor-pointer"
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            {/* Formulário de Cadastro / Edição */}
-            <form onSubmit={handleSubmitExtraRevenue} className="bg-gray-50/80 border border-gray-200 rounded-xl p-4 flex flex-col gap-3 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-gray-800">
-                  {editingRevenue ? 'Editando Receita Extra' : 'Nova Receita Extra'}
-                </span>
-                {editingRevenue && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingRevenue(null);
-                      setRevDescription('');
-                      setRevAmount('');
-                      setRevMonthsCount('1');
-                    }}
-                    className="text-[11px] text-gray-500 hover:text-gray-800 underline cursor-pointer"
-                  >
-                    Cancelar edição
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="flex flex-col gap-1">
-                  <label className="font-semibold text-gray-700" htmlFor="rev-client">Cliente</label>
-                  <select
-                    id="rev-client"
-                    value={revClientId}
-                    onChange={(e) => setRevClientId(e.target.value)}
-                    className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-semibold focus:outline-none focus:border-gray-900"
-                    required
-                  >
-                    <option value="">Selecione um cliente...</option>
-                    {sortedClientsForSelect.map(c => (
-                      <option key={c.id} value={c.id}>{c.name}</option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="flex flex-col gap-1">
-                  <label className="font-semibold text-gray-700" htmlFor="rev-category">Categoria</label>
-                  <select
-                    id="rev-category"
-                    value={revCategory}
-                    onChange={(e) => setRevCategory(e.target.value)}
-                    className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-semibold focus:outline-none focus:border-gray-900"
-                  >
-                    {EXTRA_REVENUE_CATEGORIES.map(cat => (
-                      <option key={cat} value={cat}>{cat}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-1">
-                <label className="font-semibold text-gray-700" htmlFor="rev-desc">Descrição</label>
-                <input
-                  id="rev-desc"
-                  type="text"
-                  value={revDescription}
-                  onChange={(e) => setRevDescription(e.target.value)}
-                  placeholder="Ex: Assessoria Comercial CPR ou Participação em Dividendos"
-                  className="border border-gray-200 rounded-lg p-2 bg-white text-xs focus:outline-none focus:border-gray-900"
-                  required
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="flex flex-col gap-1">
-                  <label className="font-semibold text-gray-700" htmlFor="rev-amount">Valor Mensal / Único (R$)</label>
-                  <input
-                    id="rev-amount"
-                    type="text"
-                    inputMode="decimal"
-                    value={revAmount}
-                    onChange={(e) => setRevAmount(e.target.value.replace(/[^0-9.,]/g, ''))}
-                    placeholder="Ex: 3500,00"
-                    className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-mono font-bold focus:outline-none focus:border-gray-900"
-                    required
-                  />
-                </div>
-
-                <div className="flex flex-col gap-1">
-                  <label className="font-semibold text-gray-700" htmlFor="rev-recurrence">Recorrência</label>
-                  <select
-                    id="rev-recurrence"
-                    value={revRecurrence}
-                    onChange={(e) => setRevRecurrence(e.target.value)}
-                    className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-semibold focus:outline-none focus:border-gray-900"
-                  >
-                    <option value="monthly">Recorrente Mensal (Contínuo / Sem fim)</option>
-                    <option value="once">Pontual (Apenas 1 mês)</option>
-                    <option value="period">Período Fixo (N meses)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="flex flex-col gap-1">
-                  <label className="font-semibold text-gray-700" htmlFor="rev-start">
-                    {revRecurrence === 'once' ? 'Mês de Competência' : 'Mês de Início'}
-                  </label>
-                  <input
-                    id="rev-start"
-                    type="month"
-                    value={revStartMonth}
-                    onChange={(e) => setRevStartMonth(e.target.value)}
-                    className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-semibold focus:outline-none focus:border-gray-900"
-                    required
-                  />
-                </div>
-
-                {revRecurrence === 'monthly' && (
-                  <div className="flex flex-col gap-1">
-                    <label className="font-semibold text-gray-700" htmlFor="rev-end">Mês Final (Opcional — deixe vazio para contínuo)</label>
-                    <input
-                      id="rev-end"
-                      type="month"
-                      value={revEndMonth}
-                      onChange={(e) => setRevEndMonth(e.target.value)}
-                      className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-semibold focus:outline-none focus:border-gray-900"
-                    />
-                  </div>
-                )}
-
-                {revRecurrence === 'period' && (
-                  <div className="flex flex-col gap-1">
-                    <label className="font-semibold text-gray-700" htmlFor="rev-months">Duração (Meses)</label>
-                    <input
-                      id="rev-months"
-                      type="number"
-                      min="1"
-                      max="60"
-                      value={revMonthsCount}
-                      onChange={(e) => setRevMonthsCount(e.target.value)}
-                      className="border border-gray-200 rounded-lg p-2 bg-white text-xs font-bold text-center focus:outline-none focus:border-gray-900"
-                      required
-                    />
-                  </div>
-                )}
-              </div>
-
-              {revStartMonth && (
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <span className="text-[11px] text-gray-500">
-                    {revRecurrence === 'monthly' ? (
-                      <>
-                        Receita fixa mensal a partir de <strong>{formatYmShortPT(revStartMonth)}</strong>
-                        {revEndMonth ? <> até <strong>{formatYmShortPT(revEndMonth)}</strong></> : ' (contínuo, sem data de fim)'}.
-                      </>
-                    ) : revRecurrence === 'period' && (parseInt(revMonthsCount, 10) || 1) > 1 ? (
-                      <>
-                        Vigência automática: <strong>{formatYmShortPT(revStartMonth)}</strong> até{' '}
-                        <strong>{formatYmShortPT(addMonthsToYm(revStartMonth, (parseInt(revMonthsCount, 10) || 1) - 1))}</strong>{' '}
-                        ({parseInt(revMonthsCount, 10)} meses)
-                      </>
-                    ) : (
-                      <>Lançamento pontual válido apenas em <strong>{formatYmShortPT(revStartMonth)}</strong>.</>
-                    )}
-                  </span>
-                  <button
-                    type="submit"
-                    className="px-4 py-2 bg-yellow-400 hover:bg-yellow-500 text-gray-950 font-bold rounded-lg text-xs cursor-pointer shadow-2xs"
-                  >
-                    {editingRevenue ? 'Salvar Alteração' : '+ Adicionar Receita'}
-                  </button>
-                </div>
-              )}
-            </form>
-
-            {/* Lista de Receitas Extras */}
-            <div className="flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="inline-flex bg-gray-100 p-1 rounded-lg text-[11px] font-bold">
-                  <button
-                    type="button"
-                    onClick={() => setRevListTab('period')}
-                    className={`px-3 py-1 rounded-md cursor-pointer transition-all ${
-                      revListTab === 'period' ? 'bg-white text-gray-950 shadow-2xs' : 'text-gray-500 hover:text-gray-800'
-                    }`}
-                  >
-                    Ativas em {periodLabel}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRevListTab('all')}
-                    className={`px-3 py-1 rounded-md cursor-pointer transition-all ${
-                      revListTab === 'all' ? 'bg-white text-gray-950 shadow-2xs' : 'text-gray-500 hover:text-gray-800'
-                    }`}
-                  >
-                    Todas cadastradas ({extraRevenues.length})
-                  </button>
-                </div>
-
-                {stats.extraRevenuesTotal > 0 && revListTab === 'period' && (
-                  <span className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg privacy-money">
-                    Total no mês: {formatCurrency(stats.extraRevenuesTotal)}
-                  </span>
-                )}
-              </div>
-
-              {visibleModalRevenues.length === 0 ? (
-                <div className="py-6 text-center text-xs text-gray-400 border border-dashed border-gray-200 rounded-xl">
-                  {revListTab === 'period'
-                    ? `Nenhuma receita extra vigente em ${periodLabel}.`
-                    : 'Nenhuma receita extra cadastrada ainda.'}
-                </div>
-              ) : (
-                <div className="flex flex-col gap-2 max-h-60 overflow-y-auto pr-1">
-                  {visibleModalRevenues.map(rev => {
-                    const mCount = Math.max(1, parseInt(rev.monthsCount, 10) || 1);
-                    const endYm = addMonthsToYm(rev.startMonth, mCount - 1);
-                    return (
-                      <div
-                        key={rev.id}
-                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 bg-white border border-gray-200 rounded-xl text-xs hover:border-gray-300 transition-colors"
-                      >
-                        <div className="flex flex-col gap-0.5 min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-bold text-gray-900 privacy-client">{rev.clientName}</span>
-                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 text-gray-600">
-                              {rev.category}
-                            </span>
-                            {rev.activeMatch && (
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                {rev.activeMatch.label}
-                              </span>
-                            )}
-                          </div>
-                          <span className="text-gray-700 font-medium">{rev.description}</span>
-                          <span className="text-[10px] text-gray-400">
-                            {rev.recurrence === 'monthly'
-                              ? `Recorrente mensal desde ${formatYmShortPT(rev.startMonth)}${rev.endMonth ? ` até ${formatYmShortPT(rev.endMonth)}` : ' (contínuo)'}`
-                              : mCount > 1
-                                ? `Vigência: ${formatYmShortPT(rev.startMonth)} até ${formatYmShortPT(endYm)} (${mCount} meses)`
-                                : `Competência: ${formatYmShortPT(rev.startMonth)}`}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-                          <span className="font-black text-emerald-700 text-sm privacy-money">
-                            {formatCurrency(rev.amount)}
-                            {(rev.recurrence === 'monthly' || mCount > 1) && <span className="text-[10px] font-medium text-gray-400">/mês</span>}
-                          </span>
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleStartEditExtraRevenue(rev)}
-                              className="p-1.5 border border-gray-200 rounded-md text-gray-500 hover:text-gray-900 hover:bg-gray-50 cursor-pointer"
-                              title="Editar receita extra"
-                            >
-                              <Edit3 size={12} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (window.confirm(`Deseja excluir a receita extra "${rev.description}"?`)) {
-                                  onDeleteExtraRevenue && onDeleteExtraRevenue(rev.id);
-                                }
-                              }}
-                              className="p-1.5 border border-gray-200 rounded-md text-gray-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
-                              title="Excluir receita extra"
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <ExtraRevenueModal
+        isOpen={isExtraRevenueModalOpen}
+        onClose={() => setIsExtraRevenueModalOpen(false)}
+        clients={clients}
+        extraRevenues={extraRevenues}
+        revenueCategories={revenueCategories}
+        activeMonthKey={activeMonthKey}
+        periodLabel={periodLabel}
+        prefillClientId={extraRevPrefillClientId}
+        onAddExtraRevenue={onAddExtraRevenue}
+        onUpdateExtraRevenue={onUpdateExtraRevenue}
+        onDeleteExtraRevenue={onDeleteExtraRevenue}
+      />
 
     </div>
   );

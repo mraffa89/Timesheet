@@ -1,6 +1,6 @@
 import { advanceDateByAsaasCycle } from './asaasIntegration';
 
-export const FINANCIAL_SNAPSHOT_CACHE_KEY = 'raffa_financial_snapshot_v1';
+export const FINANCIAL_SNAPSHOT_CACHE_KEY = 'raffa_asaas_financial_snapshot_v1';
 export const RECEIVED_STATUSES = ['RECEIVED', 'CONFIRMED', 'RECEIVED_IN_CASH'];
 
 export function normalizeTextKey(str) {

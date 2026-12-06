@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.10.0',
+    date: '06/12/2026',
+    title: 'Correção Receitas Extras, Botão no Financeiro e Gestão de Categorias Financeiras',
+    changes: [
+      'Corrigido erro que deixava a tela em branco ao clicar em "+ Receita Extra" no Dashboard (regra de hooks corrigida e modal extraído para componente reutilizável).',
+      'Adicionado botão "+ Receita Extra" também no cabeçalho da aba Financeiro, sincronizado em tempo real com o Dashboard e alinhado à mesma chave de cache do Asaas.',
+      'Novos painéis em Configurações para cadastrar, editar e excluir Categorias de Receitas Extras e Categorias de Despesas / Custos, sincronizados na nuvem (Supabase) e refletidos automaticamente nos formulários.'
+    ]
+  },
+  {
     version: '1.9.2',
     date: '06/12/2026',
     title: 'Paridade Exata de Faturamento entre Dashboard e Financeiro',

@@ -36,6 +36,7 @@ import {
   Wallet
 } from 'lucide-react';
 import Dashboard from './components/Dashboard';
+import { DEFAULT_REVENUE_CATEGORIES, DEFAULT_EXPENSE_CATEGORIES } from './components/ExtraRevenueModal';
 import ClientManager from './components/ClientManager';
 import TimesheetTable from './components/TimesheetTable';
 import InvoiceView from './components/InvoiceView';
@@ -206,6 +207,32 @@ function App() {
     } catch (_) {}
     return [];
   });
+  const [revenueCategories, setRevenueCategories] = useState(() => {
+    try {
+      const saved = localStorage.getItem('raffa_revenue_categories_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch (_) {}
+    return DEFAULT_REVENUE_CATEGORIES;
+  });
+  const [expenseCategories, setExpenseCategories] = useState(() => {
+    try {
+      const saved = localStorage.getItem('raffa_expense_categories_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch (_) {}
+    return DEFAULT_EXPENSE_CATEGORIES;
+  });
+  const [newRevCategoryInput, setNewRevCategoryInput] = useState('');
+  const [editingRevCatIndex, setEditingRevCatIndex] = useState(null);
+  const [editingRevCatValue, setEditingRevCatValue] = useState('');
+  const [newExpCategoryInput, setNewExpCategoryInput] = useState('');
+  const [editingExpCatIndex, setEditingExpCatIndex] = useState(null);
+  const [editingExpCatValue, setEditingExpCatValue] = useState('');
   const [whatsappAlertsConfig, setWhatsappAlertsConfig] = useState(() => {
     try {
       const saved = localStorage.getItem('raffa_financial_whatsapp_alerts_config_v1');
@@ -525,6 +552,14 @@ function App() {
                 setCancelledSubs(cloudSettings.raffa_financial_cancelled_subs_v1);
                 localStorage.setItem('raffa_financial_cancelled_subs_v1', JSON.stringify(cloudSettings.raffa_financial_cancelled_subs_v1));
               }
+              if (Array.isArray(cloudSettings.raffa_revenue_categories_v1) && cloudSettings.raffa_revenue_categories_v1.length > 0) {
+                setRevenueCategories(cloudSettings.raffa_revenue_categories_v1);
+                localStorage.setItem('raffa_revenue_categories_v1', JSON.stringify(cloudSettings.raffa_revenue_categories_v1));
+              }
+              if (Array.isArray(cloudSettings.raffa_expense_categories_v1) && cloudSettings.raffa_expense_categories_v1.length > 0) {
+                setExpenseCategories(cloudSettings.raffa_expense_categories_v1);
+                localStorage.setItem('raffa_expense_categories_v1', JSON.stringify(cloudSettings.raffa_expense_categories_v1));
+              }
               if (cloudSettings.raffa_financial_whatsapp_alerts_config_v1 && typeof cloudSettings.raffa_financial_whatsapp_alerts_config_v1 === 'object') {
                 setWhatsappAlertsConfig(cloudSettings.raffa_financial_whatsapp_alerts_config_v1);
                 localStorage.setItem('raffa_financial_whatsapp_alerts_config_v1', JSON.stringify(cloudSettings.raffa_financial_whatsapp_alerts_config_v1));
@@ -544,6 +579,8 @@ function App() {
                       key === 'raffa_financial_expenses_v1' ||
                       key === 'raffa_financial_excluded_subs_v1' ||
                       key === 'raffa_financial_cancelled_subs_v1' ||
+                      key === 'raffa_revenue_categories_v1' ||
+                      key === 'raffa_expense_categories_v1' ||
                       key === 'raffa_financial_whatsapp_alerts_config_v1'
                     ) {
                       try {
@@ -1439,6 +1476,98 @@ function App() {
     }
   };
 
+  // Categorias de Receitas Extras (sincronizadas na nuvem)
+  const saveRevenueCategories = (next) => {
+    setRevenueCategories(next);
+    localStorage.setItem('raffa_revenue_categories_v1', JSON.stringify(next));
+    syncSettingsToCloud({ raffa_revenue_categories_v1: next });
+  };
+
+  const handleAddRevenueCategory = (newCat) => {
+    const trimmed = (newCat || '').trim();
+    if (!trimmed) return;
+    if (revenueCategories.some(c => c.toLowerCase() === trimmed.toLowerCase())) {
+      alert('Esta categoria de receita já existe.');
+      return;
+    }
+    saveRevenueCategories([...revenueCategories, trimmed]);
+  };
+
+  const handleUpdateRevenueCategory = (oldCat, newCat) => {
+    const trimmed = (newCat || '').trim();
+    if (!trimmed) return;
+    if (trimmed.toLowerCase() !== oldCat.toLowerCase() && revenueCategories.some(c => c.toLowerCase() === trimmed.toLowerCase())) {
+      alert('Já existe outra categoria de receita com este nome.');
+      return;
+    }
+    saveRevenueCategories(revenueCategories.map(c => c === oldCat ? trimmed : c));
+    // Atualiza receitas extras que usavam o nome antigo
+    if (extraRevenues.some(r => r.category === oldCat)) {
+      saveExtraRevenues(extraRevenues.map(r => r.category === oldCat ? { ...r, category: trimmed } : r));
+    }
+  };
+
+  const handleDeleteRevenueCategory = (catToDelete) => {
+    if (revenueCategories.length <= 1) {
+      alert('É necessário manter pelo menos uma categoria de receita.');
+      return;
+    }
+    if (!window.confirm(`Deseja realmente excluir a categoria de receita "${catToDelete}"?`)) return;
+    saveRevenueCategories(revenueCategories.filter(c => c !== catToDelete));
+  };
+
+  const handleResetRevenueCategories = () => {
+    if (window.confirm('Deseja restaurar as categorias padrão de receitas?')) {
+      saveRevenueCategories([...DEFAULT_REVENUE_CATEGORIES]);
+    }
+  };
+
+  // Categorias de Despesas / Custos (sincronizadas na nuvem)
+  const saveExpenseCategories = (next) => {
+    setExpenseCategories(next);
+    localStorage.setItem('raffa_expense_categories_v1', JSON.stringify(next));
+    syncSettingsToCloud({ raffa_expense_categories_v1: next });
+  };
+
+  const handleAddExpenseCategory = (newCat) => {
+    const trimmed = (newCat || '').trim();
+    if (!trimmed) return;
+    if (expenseCategories.some(c => c.toLowerCase() === trimmed.toLowerCase())) {
+      alert('Esta categoria de despesa já existe.');
+      return;
+    }
+    saveExpenseCategories([...expenseCategories, trimmed]);
+  };
+
+  const handleUpdateExpenseCategory = (oldCat, newCat) => {
+    const trimmed = (newCat || '').trim();
+    if (!trimmed) return;
+    if (trimmed.toLowerCase() !== oldCat.toLowerCase() && expenseCategories.some(c => c.toLowerCase() === trimmed.toLowerCase())) {
+      alert('Já existe outra categoria de despesa com este nome.');
+      return;
+    }
+    saveExpenseCategories(expenseCategories.map(c => c === oldCat ? trimmed : c));
+    // Atualiza despesas que usavam o nome antigo
+    if (financialExpenses.some(e => e.category === oldCat)) {
+      saveFinancialExpenses(financialExpenses.map(e => e.category === oldCat ? { ...e, category: trimmed } : e));
+    }
+  };
+
+  const handleDeleteExpenseCategory = (catToDelete) => {
+    if (expenseCategories.length <= 1) {
+      alert('É necessário manter pelo menos uma categoria de despesa.');
+      return;
+    }
+    if (!window.confirm(`Deseja realmente excluir a categoria de despesa "${catToDelete}"?`)) return;
+    saveExpenseCategories(expenseCategories.filter(c => c !== catToDelete));
+  };
+
+  const handleResetExpenseCategories = () => {
+    if (window.confirm('Deseja restaurar as categorias padrão de despesas?')) {
+      saveExpenseCategories([...DEFAULT_EXPENSE_CATEGORIES]);
+    }
+  };
+
   // Backup handlers
   const handleExportBackup = () => {
     const backupData = {
@@ -1787,6 +1916,7 @@ function App() {
               entries={entries} 
               clients={clients} 
               extraRevenues={extraRevenues}
+              revenueCategories={revenueCategories}
               excludedProjectionSubs={excludedProjectionSubs}
               cancelledSubs={cancelledSubs}
               onAddExtraRevenue={handleAddExtraRevenue}
@@ -1861,6 +1991,11 @@ function App() {
             <FinancialFlow
               clients={clients}
               extraRevenues={extraRevenues}
+              revenueCategories={revenueCategories}
+              expenseCategories={expenseCategories}
+              onAddExtraRevenue={handleAddExtraRevenue}
+              onUpdateExtraRevenue={handleUpdateExtraRevenue}
+              onDeleteExtraRevenue={handleDeleteExtraRevenue}
               expenses={financialExpenses}
               onAddExpense={handleAddFinancialExpense}
               onUpdateExpense={handleUpdateFinancialExpense}
@@ -2197,6 +2332,274 @@ function App() {
                             <button
                               type="button"
                               onClick={() => handleDeleteCategory(cat)}
+                              className="p-1 text-gray-400 hover:text-red-700 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                              title="Excluir Categoria"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Revenue Categories Management Card */}
+                <div className="bg-white border border-gray-150 rounded-xl p-6 shadow-xs flex flex-col gap-4 md:col-span-2">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-gray-100 gap-2">
+                    <div>
+                      <h3 className="font-title text-base font-bold text-gray-900 flex items-center gap-2">
+                        <DollarSign size={18} className="text-emerald-600" />
+                        <span>Categorias de Receitas Extras</span>
+                      </h3>
+                      <p className="text-xs text-gray-500 mt-0.5">
+                        Cadastre, edite ou remova as categorias usadas nos lançamentos de Receitas Extras (Dashboard e Financeiro).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleResetRevenueCategories}
+                      className="text-[11px] font-bold text-gray-500 hover:text-gray-800 underline self-start sm:self-auto cursor-pointer"
+                    >
+                      Restaurar Padrões
+                    </button>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="Nome da nova categoria de receita (ex: Dividendos, Mentoria, Comissão...)"
+                      value={newRevCategoryInput}
+                      onChange={(e) => setNewRevCategoryInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          if (newRevCategoryInput.trim()) {
+                            handleAddRevenueCategory(newRevCategoryInput);
+                            setNewRevCategoryInput('');
+                          }
+                        }
+                      }}
+                      className="border border-gray-200 rounded-lg px-3 py-2 text-xs flex-1 focus:outline-none focus:border-emerald-500 bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (newRevCategoryInput.trim()) {
+                          handleAddRevenueCategory(newRevCategoryInput);
+                          setNewRevCategoryInput('');
+                        }
+                      }}
+                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs transition-colors cursor-pointer flex items-center gap-1.5 shrink-0 shadow-xs"
+                    >
+                      <Plus size={14} /> Adicionar Receita
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 pt-2">
+                    {revenueCategories.map((cat, idx) => {
+                      const isEditing = editingRevCatIndex === idx;
+                      if (isEditing) {
+                        return (
+                          <div key={idx} className="flex items-center gap-1.5 p-2 bg-emerald-50 border border-emerald-300 rounded-lg">
+                            <input
+                              type="text"
+                              autoFocus
+                              value={editingRevCatValue}
+                              onChange={(e) => setEditingRevCatValue(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  handleUpdateRevenueCategory(cat, editingRevCatValue);
+                                  setEditingRevCatIndex(null);
+                                } else if (e.key === 'Escape') {
+                                  setEditingRevCatIndex(null);
+                                }
+                              }}
+                              className="px-2 py-1 bg-white border border-emerald-400 rounded text-xs text-gray-950 font-bold w-full focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleUpdateRevenueCategory(cat, editingRevCatValue);
+                                setEditingRevCatIndex(null);
+                              }}
+                              className="p-1 text-green-700 hover:bg-green-100 rounded cursor-pointer"
+                              title="Salvar"
+                            >
+                              <CheckCircle2 size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingRevCatIndex(null)}
+                              className="p-1 text-gray-400 hover:bg-gray-200 rounded cursor-pointer"
+                              title="Cancelar"
+                            >
+                              <X size={15} />
+                            </button>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={idx}
+                          className="flex items-center justify-between px-3 py-2 bg-gray-50 hover:bg-emerald-50/40 border border-gray-200 hover:border-emerald-300 rounded-lg transition-colors group"
+                        >
+                          <div className="flex items-center gap-2 truncate">
+                            <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+                            <span className="text-xs font-bold text-gray-800 truncate" title={cat}>
+                              {cat}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingRevCatIndex(idx);
+                                setEditingRevCatValue(cat);
+                              }}
+                              className="p-1 text-gray-400 hover:text-emerald-700 hover:bg-emerald-100 rounded transition-colors cursor-pointer"
+                              title="Editar Categoria"
+                            >
+                              <Edit2 size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteRevenueCategory(cat)}
+                              className="p-1 text-gray-400 hover:text-red-700 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                              title="Excluir Categoria"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Expense Categories Management Card */}
+                <div className="bg-white border border-gray-150 rounded-xl p-6 shadow-xs flex flex-col gap-4 md:col-span-2">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-gray-100 gap-2">
+                    <div>
+                      <h3 className="font-title text-base font-bold text-gray-900 flex items-center gap-2">
+                        <Wallet size={18} className="text-red-600" />
+                        <span>Categorias de Despesas / Custos</span>
+                      </h3>
+                      <p className="text-xs text-gray-500 mt-0.5">
+                        Cadastre, edite ou remova as categorias usadas nos lançamentos de Custos e Despesas no Financeiro.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleResetExpenseCategories}
+                      className="text-[11px] font-bold text-gray-500 hover:text-gray-800 underline self-start sm:self-auto cursor-pointer"
+                    >
+                      Restaurar Padrões
+                    </button>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="Nome da nova categoria de despesa (ex: Ferramentas IA, Impostos, Escritório...)"
+                      value={newExpCategoryInput}
+                      onChange={(e) => setNewExpCategoryInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          if (newExpCategoryInput.trim()) {
+                            handleAddExpenseCategory(newExpCategoryInput);
+                            setNewExpCategoryInput('');
+                          }
+                        }
+                      }}
+                      className="border border-gray-200 rounded-lg px-3 py-2 text-xs flex-1 focus:outline-none focus:border-red-500 bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (newExpCategoryInput.trim()) {
+                          handleAddExpenseCategory(newExpCategoryInput);
+                          setNewExpCategoryInput('');
+                        }
+                      }}
+                      className="px-4 py-2 bg-gray-900 hover:bg-black text-white font-bold rounded-lg text-xs transition-colors cursor-pointer flex items-center gap-1.5 shrink-0 shadow-xs"
+                    >
+                      <Plus size={14} /> Adicionar Despesa
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 pt-2">
+                    {expenseCategories.map((cat, idx) => {
+                      const isEditing = editingExpCatIndex === idx;
+                      if (isEditing) {
+                        return (
+                          <div key={idx} className="flex items-center gap-1.5 p-2 bg-red-50 border border-red-300 rounded-lg">
+                            <input
+                              type="text"
+                              autoFocus
+                              value={editingExpCatValue}
+                              onChange={(e) => setEditingExpCatValue(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  handleUpdateExpenseCategory(cat, editingExpCatValue);
+                                  setEditingExpCatIndex(null);
+                                } else if (e.key === 'Escape') {
+                                  setEditingExpCatIndex(null);
+                                }
+                              }}
+                              className="px-2 py-1 bg-white border border-red-400 rounded text-xs text-gray-950 font-bold w-full focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleUpdateExpenseCategory(cat, editingExpCatValue);
+                                setEditingExpCatIndex(null);
+                              }}
+                              className="p-1 text-green-700 hover:bg-green-100 rounded cursor-pointer"
+                              title="Salvar"
+                            >
+                              <CheckCircle2 size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingExpCatIndex(null)}
+                              className="p-1 text-gray-400 hover:bg-gray-200 rounded cursor-pointer"
+                              title="Cancelar"
+                            >
+                              <X size={15} />
+                            </button>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={idx}
+                          className="flex items-center justify-between px-3 py-2 bg-gray-50 hover:bg-red-50/40 border border-gray-200 hover:border-red-300 rounded-lg transition-colors group"
+                        >
+                          <div className="flex items-center gap-2 truncate">
+                            <span className="w-2 h-2 rounded-full bg-red-500 shrink-0"></span>
+                            <span className="text-xs font-bold text-gray-800 truncate" title={cat}>
+                              {cat}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingExpCatIndex(idx);
+                                setEditingExpCatValue(cat);
+                              }}
+                              className="p-1 text-gray-400 hover:text-red-700 hover:bg-red-100 rounded transition-colors cursor-pointer"
+                              title="Editar Categoria"
+                            >
+                              <Edit2 size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteExpenseCategory(cat)}
                               className="p-1 text-gray-400 hover:text-red-700 hover:bg-red-50 rounded transition-colors cursor-pointer"
                               title="Excluir Categoria"
                             >

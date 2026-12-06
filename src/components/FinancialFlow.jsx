@@ -35,18 +35,11 @@ import {
 } from '../utils/asaasIntegration';
 import { formatCpfCnpj } from '../utils/cnpjLookup';
 import PrivacyToggle from './PrivacyToggle';
+import ExtraRevenueModal, { DEFAULT_REVENUE_CATEGORIES, DEFAULT_EXPENSE_CATEGORIES } from './ExtraRevenueModal';
 
 const SNAPSHOT_CACHE_KEY = 'raffa_asaas_financial_snapshot_v1';
 
-const EXPENSE_CATEGORIES = [
-  'Freelancers / Prestadores',
-  'Ferramentas / Softwares',
-  'Impostos / Contabilidade',
-  'Infraestrutura / Servidor',
-  'Marketing / Anúncios',
-  'Administrativo',
-  'Outro'
-];
+const EXPENSE_CATEGORIES = DEFAULT_EXPENSE_CATEGORIES;
 
 const CYCLE_LABELS = {
   WEEKLY: 'Semanal',
@@ -257,6 +250,11 @@ function buildFirstRenewalDescription({ baseDescription, oldValue, newValue, ipc
 export default function FinancialFlow({
   clients = [],
   extraRevenues = [],
+  revenueCategories = DEFAULT_REVENUE_CATEGORIES,
+  expenseCategories = DEFAULT_EXPENSE_CATEGORIES,
+  onAddExtraRevenue,
+  onUpdateExtraRevenue,
+  onDeleteExtraRevenue,
   expenses = [],
   onAddExpense,
   onUpdateExpense,
@@ -273,6 +271,10 @@ export default function FinancialFlow({
   onNavigateToTab,
   onRenewalAlertCountChange
 }) {
+  const activeExpenseCategories = (Array.isArray(expenseCategories) && expenseCategories.length > 0)
+    ? expenseCategories
+    : EXPENSE_CATEGORIES;
+  const [isExtraRevenueModalOpen, setIsExtraRevenueModalOpen] = useState(false);
   const nowObj = useMemo(() => new Date(), []);
   const currentYear = nowObj.getFullYear();
   const currentMonthKey = `${currentYear}-${String(nowObj.getMonth() + 1).padStart(2, '0')}`;
@@ -1248,6 +1250,21 @@ export default function FinancialFlow({
             <MessageCircle size={14} className={whatsappAlertsConfig?.enabled ? 'text-emerald-600' : 'text-gray-500'} />
             <span>Alertas WhatsApp</span>
             {whatsappAlertsConfig?.enabled && <span className="w-2 h-2 rounded-full bg-emerald-500"></span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsExtraRevenueModalOpen(true)}
+            className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs transition-colors cursor-pointer"
+            title="Lançar ou gerenciar receitas extras por cliente (dividendos, assessorias, projetos fechados)"
+          >
+            <Plus size={14} />
+            <span>Receita Extra</span>
+            {extraRevenues.length > 0 && (
+              <span className="ml-0.5 px-1.5 py-0.2 bg-emerald-900/40 text-white rounded-full text-[10px] font-black">
+                {extraRevenues.length}
+              </span>
+            )}
           </button>
 
           <button
@@ -2833,7 +2850,10 @@ export default function FinancialFlow({
                     onChange={(e) => setExpCategory(e.target.value)}
                     className="border border-gray-200 rounded-lg p-2.5 bg-white font-semibold focus:outline-none focus:border-gray-900"
                   >
-                    {EXPENSE_CATEGORIES.map(c => (
+                    {(!activeExpenseCategories.includes(expCategory) && expCategory) && (
+                      <option value={expCategory}>{expCategory}</option>
+                    )}
+                    {activeExpenseCategories.map(c => (
                       <option key={c} value={c}>{c}</option>
                     ))}
                   </select>
@@ -3095,6 +3115,19 @@ export default function FinancialFlow({
           </div>
         </div>
       )}
+      {/* Modal de Receitas Extras (compartilhado com o Dashboard) */}
+      <ExtraRevenueModal
+        isOpen={isExtraRevenueModalOpen}
+        onClose={() => setIsExtraRevenueModalOpen(false)}
+        clients={clients}
+        extraRevenues={extraRevenues}
+        revenueCategories={revenueCategories}
+        activeMonthKey={activePeriodMonths[0] || currentMonthKey}
+        periodLabel={activePeriodLabel}
+        onAddExtraRevenue={onAddExtraRevenue}
+        onUpdateExtraRevenue={onUpdateExtraRevenue}
+        onDeleteExtraRevenue={onDeleteExtraRevenue}
+      />
     </div>
   );
 }
