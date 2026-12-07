@@ -31,6 +31,7 @@ COPY package*.json ./
 # Copy Node.js backend & MCP server
 COPY server.js /app/server.js
 COPY mcpServer.js /app/mcpServer.js
+COPY server /app/server
 
 # Copy custom Nginx configuration
 COPY nginx.conf /etc/nginx/conf.d/default.conf

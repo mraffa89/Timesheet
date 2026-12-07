@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '2.0.0',
+    date: '07/12/2026',
+    title: 'Servidor MCP v2.0 — Paridade Completa de Interface, Cobranças por Cliente, Prévias e Escopos',
+    changes: [
+      'Corrigidos os bugs de paridade detectados em 07/12/2026: list_clients/entries agora usam schema real canônico (nunca engolem erro de fonte como lista vazia), get_financial_summary respeita monthsPast=0 e monthsFuture=0, e buscas do Asaas usam janela estreita com cache por período para eliminar timeouts.',
+      'Novas ferramentas de cobranças: list_charges, get_charge e get_billing_by_client com agrupamento no servidor antes da paginação, IDs estáveis, vínculo estrito por ID/CNPJ (sem matching ambíguo por nome), detecção de homônimos e separação Asaas vs fora do Asaas.',
+      'Paridade completa com todas as telas: get_capabilities, get_client, get_dashboard_metrics (reconciliando Competência vs Financeiro), get_dre_breakdown, list_subscriptions, list_freelancers_and_tasks, get_system_config_summary, sync_financial_sources e fluxos prévia+confirmação com escopos e idempotência (Planyway CSV, Demonstrativo/Cobrança e Fechamento de Prestador).'
+    ]
+  },
+  {
     version: '1.13.0',
     date: '07/12/2026',
     title: 'Servidor MCP (Model Context Protocol) & API REST Somente Leitura para Agentes de IA',
