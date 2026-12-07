@@ -329,6 +329,42 @@ export function hashCanonicalPayload(obj) {
   return crypto.createHash('sha256').update(canonical).digest('hex');
 }
 
+/**
+ * Distribuição determinística de centavos em rateio diário por subperíodo de um mês.
+ * Garante que a soma das parcelas (ex: 1–5 + 6–25 + 26–31) recompõe EXATAMENTE o total mensal em centavos!
+ */
+export function allocateMonthlyCentsForInterval(fullMonthlyCents, monthYm, intervalStartDate, intervalEndDate) {
+  const [y, m] = String(monthYm).split('-').map(Number);
+  const daysInMonth = new Date(y, m, 0).getDate();
+  const monthStart = `${monthYm}-01`;
+  const monthEnd = `${monthYm}-${String(daysInMonth).padStart(2, '0')}`;
+
+  const effStart = intervalStartDate > monthStart ? intervalStartDate : monthStart;
+  const effEnd = intervalEndDate < monthEnd ? intervalEndDate : monthEnd;
+  if (effStart > effEnd) {
+    return { allocatedCents: 0, daysInInterval: 0, daysInMonth, isFullMonth: false };
+  }
+
+  const startDay = Number(effStart.slice(8, 10));
+  const endDay = Number(effEnd.slice(8, 10));
+  const daysInInterval = endDay - startDay + 1;
+  const isFullMonth = daysInInterval === daysInMonth;
+
+  if (isFullMonth) {
+    return { allocatedCents: fullMonthlyCents, daysInInterval, daysInMonth, isFullMonth: true };
+  }
+
+  // Distribuição cumulativa exata: cum(endDay) - cum(startDay - 1) garante soma telescópica exata!
+  const cumEnd = Math.round((fullMonthlyCents * endDay) / daysInMonth);
+  const cumBeforeStart = Math.round((fullMonthlyCents * (startDay - 1)) / daysInMonth);
+  return {
+    allocatedCents: cumEnd - cumBeforeStart,
+    daysInInterval,
+    daysInMonth,
+    isFullMonth: false
+  };
+}
+
 export function normalizeAsaasChargeStatus(rawStatus) {
   const s = String(rawStatus || 'PENDING').toUpperCase();
   if (RECEIVED_STATUSES.includes(s)) return 'paid';

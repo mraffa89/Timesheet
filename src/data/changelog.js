@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '2.1.0',
+    date: '07/12/2026',
+    title: 'Servidor MCP v2.1 — Correções da Auditoria Codex, Artefatos PDF/CSV, Escritas Seguras e Homologação QA',
+    changes: [
+      'Correções de leitura auditadas: DRE submensal com rateio exato em centavos (despesas pontuais respeitam datas exatas e referência mensal integral separada como não aditiva), renovações/MRR separando activeMrrAtRisk de assinaturas EXPIRED, busca direta de cobranças em get_charge e alertas OVERDUE rápidos sem timeout HTTP 504.',
+      'Contrato MCP endurecido: outputSchema JSON Schema publicado em todas as 31 ferramentas, filtros explícitos category/billability no timesheet (rejeitando type=billable com erro acionável), política explícita de importação parcial do Planyway em 3 etapas com validação de mappingsHash e consulta por importId.',
+      'Fluxos completos de escrita e homologação: upsert_client com histórico contratual e VERSION_CONFLICT, manage_timesheet_entries (incluindo prévia/commit em lote), manage_freelancer_task com máquina de estados, artefatos PDF/CSV recuperáveis em /api/mcp/artifacts/:id, reconciliação pós-aceite, coalescência de concorrência, isolamento multiempresa, auditoria (get_audit_log) e servidor QA sintético (npm run mcp:staging).'
+    ]
+  },
+  {
     version: '2.0.0',
     date: '07/12/2026',
     title: 'Servidor MCP v2.0 — Paridade Completa de Interface, Cobranças por Cliente, Prévias e Escopos',

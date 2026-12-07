@@ -4,6 +4,7 @@ import {
   DEFAULT_TIMEZONE,
   McpDomainError,
   advanceDateByCycle,
+  allocateMonthlyCentsForInterval,
   buildClientIdentityIndex,
   cleanDigits,
   diffDaysIso,
@@ -478,6 +479,15 @@ export function analyzePlanywayCsvService(args, { core, boardMap = {}, requestId
     const resolvedClient = mappedTarget && clientById.has(mappedTarget) ? clientById.get(mappedTarget) : null;
     if (!resolvedClient) {
       unmappedBoardsSet.add(board);
+      invalidRows.push({
+        lineNumber: i + 1,
+        board,
+        description,
+        rawDuration: cols[hoursIdx] || null,
+        rawDate: dateIdx >= 0 ? (cols[dateIdx] || null) : null,
+        reason: `Quadro "${board}" sem cliente mapeado.`
+      });
+      continue;
     }
 
     const dedupKey = `${resolvedClient?.id || `board:${normalizeText(board)}`}|${dateIso}|${normalizeText(description)}|${Math.round(hoursExact * 100)}`;
@@ -506,7 +516,26 @@ export function analyzePlanywayCsvService(args, { core, boardMap = {}, requestId
   }
 
   const totalValidHours = validRows.reduce((s, r) => s + r.hours, 0);
-  const batchHash = hashCanonicalPayload({ fileName: args.fileName || 'planyway.csv', rows: validRows });
+  const allowPartial = Boolean(args.allowPartial);
+  const mappingsHash = hashCanonicalPayload(mergedBoardMap);
+  const fileHash = hashCanonicalPayload({ fileName: args.fileName || 'planyway.csv', csvText });
+  const batchHash = hashCanonicalPayload({ fileHash, mappingsHash, rows: validRows });
+  const previewVersion = `pv_${batchHash.slice(0, 12)}`;
+
+  const blockedReasons = [];
+  if (unmappedBoardsSet.size > 0) {
+    blockedReasons.push(`${unmappedBoardsSet.size} quadro(s) sem cliente associado: ${Array.from(unmappedBoardsSet).join(', ')}.`);
+  }
+  if (invalidRows.length > 0 && !allowPartial) {
+    blockedReasons.push(`${invalidRows.length} linha(s) inválida(s) bloqueiam a importação integral. Corrija o CSV ou habilite allowPartial=true com seleção explícita das linhas válidas.`);
+  }
+  if (validRows.length === 0) {
+    blockedReasons.push('Nenhuma linha válida nova para importar (todas são duplicadas ou inválidas).');
+  }
+
+  const readyToConfirm =
+    validRows.length > 0 &&
+    ((unmappedBoardsSet.size === 0 && invalidRows.length === 0) || allowPartial);
 
   return {
     metric: 'planyway_csv_analysis',
@@ -514,22 +543,38 @@ export function analyzePlanywayCsvService(args, { core, boardMap = {}, requestId
     asOf: getNowIsoBrt(),
     requestId,
     fileName: args.fileName || 'planyway.csv',
+    fileHash,
+    mappingsHash,
     batchHash,
+    previewVersion,
+    partialImportPolicy: {
+      allowPartial,
+      mode: allowPartial ? 'partial_explicit_selection' : 'strict_all_or_nothing',
+      rule: allowPartial
+        ? 'Importação parcial autorizada: na confirmação, informe approvedValidLineNumbers (ou approvePartial=true) e o mesmo mappingsHash.'
+        : 'Política padrão estrita: linhas inválidas ou quadros não mapeados bloqueiam a confirmação até correção ou allowPartial=true.'
+    },
+    resolvedBoardMappings: mergedBoardMap,
     summary: {
       totalDataLines: lines.length - 1,
       validRowsCount: validRows.length,
+      willImportCount: validRows.length,
       duplicateRowsCount: duplicateRows.length,
+      willIgnoreDuplicateCount: duplicateRows.length,
       invalidRowsCount: invalidRows.length,
+      blockedInvalidCount: invalidRows.length,
       unmappedBoardsCount: unmappedBoardsSet.size,
       totalValidHours: Number(totalValidHours.toFixed(4)),
       unit: 'hours'
     },
     unmappedBoards: Array.from(unmappedBoardsSet),
-    readyToConfirm: validRows.length > 0 && unmappedBoardsSet.size === 0,
+    readyToConfirm,
+    blockedReasons,
+    validLineNumbers: validRows.map(r => r.lineNumber),
     validRowsPreview: validRows.slice(0, 50),
     duplicateRows: duplicateRows.slice(0, 50),
     invalidRows: invalidRows.slice(0, 50),
-    _allValidRows: validRows // usado internamente para persistir o lote analisado
+    _allValidRows: validRows
   };
 }
 
@@ -538,14 +583,22 @@ export function analyzePlanywayCsvService(args, { core, boardMap = {}, requestId
  */
 export function previewInvoiceStatementService(args, { core, asaas, settingsMap, requestId }) {
   const clientId = String(args.clientId || '').trim();
+  const clientName = normalizeText(args.clientName || '');
   const month = String(args.month || getCurrentMonthKey()).slice(0, 7);
-  if (!clientId) {
-    throw new McpDomainError('INVALID_ARGUMENT', 'Informe "clientId" para preparar a prévia do demonstrativo.', { statusCode: 400, requestId });
+  if (!clientId && !clientName) {
+    throw new McpDomainError('INVALID_ARGUMENT', 'Informe "clientId" ou "clientName" para preparar a prévia do demonstrativo.', { statusCode: 400, requestId });
   }
 
-  const client = (core.clients || []).find(c => c.id === clientId);
+  let client = clientId ? (core.clients || []).find(c => c.id === clientId) : null;
+  if (!client && clientName) {
+    const matches = (core.clients || []).filter(c => normalizeText(c.name).includes(clientName));
+    if (matches.length > 1) {
+      throw new McpDomainError('AMBIGUOUS_CLIENT', `Mais de um cliente corresponde a "${args.clientName}". Informe "clientId".`, { statusCode: 409, requestId, details: { candidates: matches.map(m => ({ id: m.id, name: m.name })) } });
+    }
+    client = matches[0] || null;
+  }
   if (!client) {
-    throw new McpDomainError('NOT_FOUND', `Cliente "${clientId}" não encontrado no cadastro local.`, { statusCode: 404, requestId });
+    throw new McpDomainError('NOT_FOUND', `Cliente "${clientId || args.clientName}" não encontrado no cadastro local.`, { statusCode: 404, requestId });
   }
 
   const dueDate = args.dueDate ? String(args.dueDate).slice(0, 10) : `${getCurrentMonthKey()}-10`;
@@ -671,17 +724,64 @@ export function getDreBreakdownService(args, { core, asaas, requestId }) {
 
   const includeFreelancers = args.includeFreelancers !== false;
   const manualExpenses = [];
+  let datedExpensesCents = 0;
+  let proratedMonthlyExpensesCents = 0;
+  let fullMonthlyReferenceCents = 0;
+  let hasSubMonthRange = false;
+
   built.period.months.forEach(ym => {
+    const [y, m] = ym.split('-').map(Number);
+    const daysInMonth = new Date(y, m, 0).getDate();
+    const isFullMonthForYm = built.period.startDate <= `${ym}-01` && built.period.endDate >= `${ym}-${String(daysInMonth).padStart(2, '0')}`;
+    if (!isFullMonthForYm) hasSubMonthRange = true;
+
     (core.expenses || []).forEach(e => {
-      if (isExpenseActiveInMonth(e, ym)) {
+      if (!isExpenseActiveInMonth(e, ym)) return;
+      const fullCents = toCents(e.amount);
+      if (fullCents <= 0) return;
+
+      const exactDate = e.dueDate || e.expenseDate || e.date || null;
+      if (exactDate && /^\d{4}-\d{2}-\d{2}$/.test(String(exactDate))) {
+        // Despesa pontual com data exata: entra SOMENTE se a data estiver dentro do intervalo!
+        const iso = String(exactDate).slice(0, 10);
+        if (iso < built.period.startDate || iso > built.period.endDate) return;
+        datedExpensesCents += fullCents;
         manualExpenses.push({
           id: e.id,
           month: ym,
+          expenseDate: iso,
           description: e.description,
           category: e.category,
-          recurrence: e.recurrence,
-          amount: round2(e.amount),
-          amountCents: toCents(e.amount)
+          recurrence: e.recurrence || 'once',
+          allocationBasis: 'exact_date',
+          isAdditive: true,
+          fullMonthlyAmount: fromCents(fullCents),
+          fullMonthlyAmountCents: fullCents,
+          amount: fromCents(fullCents),
+          amountCents: fullCents,
+          daysInInterval: 1,
+          daysInMonth
+        });
+      } else {
+        // Despesa de competência mensal (sem dia exato): rateio diário determinístico em centavos!
+        const alloc = allocateMonthlyCentsForInterval(fullCents, ym, built.period.startDate, built.period.endDate);
+        proratedMonthlyExpensesCents += alloc.allocatedCents;
+        fullMonthlyReferenceCents += fullCents;
+        manualExpenses.push({
+          id: e.id,
+          month: ym,
+          expenseDate: null,
+          description: e.description,
+          category: e.category,
+          recurrence: e.recurrence || 'monthly',
+          allocationBasis: alloc.isFullMonth ? 'full_month_competence' : 'prorated_by_days',
+          isAdditive: true,
+          fullMonthlyAmount: fromCents(fullCents),
+          fullMonthlyAmountCents: fullCents,
+          amount: fromCents(alloc.allocatedCents),
+          amountCents: alloc.allocatedCents,
+          daysInInterval: alloc.daysInInterval,
+          daysInMonth: alloc.daysInMonth
         });
       }
     });
@@ -701,6 +801,8 @@ export function getDreBreakdownService(args, { core, asaas, requestId }) {
             title: t.title,
             category: t.category,
             date: t.refDate,
+            allocationBasis: 'exact_date',
+            isAdditive: true,
             hours: Number(t.hours.toFixed(4)),
             status: t.status,
             amount: round2(amt),
@@ -710,7 +812,7 @@ export function getDreBreakdownService(args, { core, asaas, requestId }) {
         .filter(x => x.amountCents > 0)
     : [];
 
-  const manualExpCents = manualExpenses.reduce((s, e) => s + e.amountCents, 0);
+  const manualExpCents = datedExpensesCents + proratedMonthlyExpensesCents;
   const freelaExpCents = freelancerCosts.reduce((s, e) => s + e.amountCents, 0);
   const totalExpCents = manualExpCents + freelaExpCents;
   const grossCents = built.summary.totalAmountCents;
@@ -720,6 +822,11 @@ export function getDreBreakdownService(args, { core, asaas, requestId }) {
     metric: 'financial_dre_breakdown',
     period: built.period,
     dateBasis: built.dateBasis,
+    isSubMonthInterval: hasSubMonthRange,
+    expenseAllocationPolicy: {
+      datedExpenses: 'Despesas pontuais com data exata e pagamentos de freelancers entram exclusivamente nos intervalos que contêm sua data.',
+      monthlyCompetenceExpenses: 'Despesas sem dia fixo (competência mensal/recorrentes) são rateadas proporcionalmente aos dias do intervalo com distribuição cumulativa exata em centavos, garantindo que subperíodos (ex: 1–5 + 6–25 + 26–31) somem exatamente o total mensal.'
+    },
     timezone: DEFAULT_TIMEZONE,
     currency: DEFAULT_CURRENCY,
     asOf: getNowIsoBrt(),
@@ -730,6 +837,10 @@ export function getDreBreakdownService(args, { core, asaas, requestId }) {
       grossRevenue: fromCents(grossCents),
       grossRevenueCents: grossCents,
       revenueLines: built.summary.bySource,
+      datedExpenses: fromCents(datedExpensesCents),
+      datedExpensesCents,
+      proratedMonthlyExpenses: fromCents(proratedMonthlyExpensesCents),
+      proratedMonthlyExpensesCents,
       manualExpenses: fromCents(manualExpCents),
       manualExpensesCents: manualExpCents,
       freelancerCosts: fromCents(freelaExpCents),
@@ -740,6 +851,12 @@ export function getDreBreakdownService(args, { core, asaas, requestId }) {
       netProfitCents: netCents,
       profitMarginPct: grossCents > 0 ? round2((netCents / grossCents) * 100) : null
     },
+    nonAdditiveMonthlyReference: {
+      isAdditive: false,
+      fullMonthlyCompetenceExpenses: fromCents(fullMonthlyReferenceCents),
+      fullMonthlyCompetenceExpensesCents: fullMonthlyReferenceCents,
+      note: 'Referência integral das despesas de competência mensal nos meses tocados pelo intervalo. NÃO somar este campo entre subperíodos do mesmo mês.'
+    },
     drillDown: args.includeRecords !== false ? {
       revenueRecordsCount: built.filtered.length,
       revenueRecords: built.filtered.slice(0, 100).map(r => ({
@@ -748,7 +865,8 @@ export function getDreBreakdownService(args, { core, asaas, requestId }) {
         source: r.source,
         dueDate: r.dueDate,
         normalizedStatus: r.normalizedStatus,
-        amount: r.faceValue
+        amount: r.faceValue,
+        amountCents: r.faceValueCents
       })),
       manualExpenseRecords: manualExpenses,
       freelancerCostRecords: freelancerCosts
@@ -757,7 +875,7 @@ export function getDreBreakdownService(args, { core, asaas, requestId }) {
 }
 
 export function listSubscriptionsService(args, { core, asaas, requestId }) {
-  const todayIso = getTodayIsoBrt();
+  const evaluationDate = args.asOfDate ? String(args.asOfDate).slice(0, 10) : getTodayIsoBrt();
   const windowDays = parseOptionalInt(args.windowDays, 30, { min: 1, max: 365 });
   const onlyExpiring = Boolean(args.onlyExpiring);
   const cancelledSet = new Set(core.cancelledSubs || []);
@@ -773,38 +891,96 @@ export function listSubscriptionsService(args, { core, asaas, requestId }) {
     YEARLY: 1 / 12
   };
 
-  const activeOnly = (asaas.subscriptions || []).filter(s => s.status === 'ACTIVE');
-  let totalMrrCents = 0;
+  const activeOnly = (asaas.subscriptions || []).filter(s => String(s.status || '').toUpperCase() === 'ACTIVE');
+  let activeMrrCents = 0;
+  let activeMrrAtRiskCents = 0;
+  let expiredUnrenewedMonthlyCents = 0;
 
   const enriched = (asaas.subscriptions || []).map(sub => {
-    const isCancelled = cancelledSet.has(sub.id);
+    const originalStatus = String(sub.status || 'ACTIVE').toUpperCase();
+    const isCancelled = cancelledSet.has(sub.id) || originalStatus === 'INACTIVE' || originalStatus === 'CANCELLED';
     const isExcluded = isCancelled || excludedSet.has(sub.id);
     const mult = cycleMonthlyMultiplier[String(sub.cycle || 'MONTHLY').toUpperCase()] || 1;
-    const mrrCents = Math.round(toCents(sub.value) * mult);
-    if (sub.status === 'ACTIVE' && !isExcluded) totalMrrCents += mrrCents;
+    const monthlyEquivCents = Math.round(toCents(sub.value) * mult);
 
-    const endRef = sub.endDate || sub.computedEndDate || (sub.status === 'EXPIRED' ? sub.nextDueDate : null);
-    const daysUntilEnd = endRef ? diffDaysIso(endRef, todayIso) : null;
-    const alreadyRenewed = Boolean(endRef && activeOnly.some(other =>
-      other.id !== sub.id &&
-      other.customer === sub.customer &&
-      ((other.nextDueDate && other.nextDueDate > endRef) || (other.dateCreated && sub.dateCreated && other.dateCreated > sub.dateCreated))
-    ));
-    const isExpiringInWindow = !isCancelled && !alreadyRenewed && daysUntilEnd !== null && daysUntilEnd <= windowDays;
+    const endRef = sub.endDate || sub.computedEndDate || (originalStatus === 'EXPIRED' ? sub.nextDueDate : null);
+    const daysUntilEnd = endRef ? diffDaysIso(endRef, evaluationDate) : null;
+
+    // Vínculo explícito com assinatura substituta mais nova para o mesmo cliente
+    const replacementSub = endRef
+      ? activeOnly.find(other =>
+          other.id !== sub.id &&
+          other.customer === sub.customer &&
+          ((other.nextDueDate && other.nextDueDate > endRef) || (other.dateCreated && sub.dateCreated && other.dateCreated > sub.dateCreated))
+        )
+      : null;
+    const alreadyRenewed = Boolean(replacementSub);
+
+    // Classificação derivada estrita (separa MRR ativo em risco de expiradas/canceladas/substituídas!)
+    let derivedClassification = 'active_healthy';
+    let classificationReason = 'Assinatura ativa fora da janela de renovação.';
+    let mrrActiveContributionCents = 0;
+    let activeMrrAtRiskContributionCents = 0;
+    let expiredUnrenewedContributionCents = 0;
+
+    if (isCancelled) {
+      derivedClassification = 'cancelled';
+      classificationReason = 'Assinatura marcada como cancelada/inativa.';
+    } else if (alreadyRenewed) {
+      derivedClassification = 'already_renewed';
+      classificationReason = `Substituída pela assinatura ativa ${replacementSub.id}.`;
+    } else if (originalStatus === 'EXPIRED') {
+      derivedClassification = 'expired_unrenewed';
+      classificationReason = 'Assinatura expirada no provedor sem nova assinatura ativa substituta (NÃO entra no MRR ativo em risco).';
+      if (daysUntilEnd !== null && daysUntilEnd >= -60 && daysUntilEnd <= windowDays) {
+        expiredUnrenewedContributionCents = monthlyEquivCents;
+        expiredUnrenewedMonthlyCents += monthlyEquivCents;
+      }
+    } else if (originalStatus === 'ACTIVE') {
+      if (!isExcluded) {
+        mrrActiveContributionCents = monthlyEquivCents;
+        activeMrrCents += monthlyEquivCents;
+      }
+      if (daysUntilEnd !== null && daysUntilEnd >= 0 && daysUntilEnd <= windowDays) {
+        derivedClassification = 'active_renewing_soon';
+        classificationReason = `Assinatura ativa com término em ${daysUntilEnd} dia(s) (dentro da janela de ${windowDays}d).`;
+        if (!isExcluded) {
+          activeMrrAtRiskContributionCents = monthlyEquivCents;
+          activeMrrAtRiskCents += monthlyEquivCents;
+        }
+      } else if (daysUntilEnd !== null && daysUntilEnd < 0) {
+        derivedClassification = 'active_past_end_date';
+        classificationReason = `Assinatura ainda marcada ACTIVE no provedor com data final há ${Math.abs(daysUntilEnd)} dia(s).`;
+        if (!isExcluded) {
+          activeMrrAtRiskContributionCents = monthlyEquivCents;
+          activeMrrAtRiskCents += monthlyEquivCents;
+        }
+      }
+    }
+
+    const isExpiringInWindow = ['active_renewing_soon', 'active_past_end_date'].includes(derivedClassification);
 
     return {
       subscriptionId: sub.id,
       asaasCustomerId: sub.customer,
       clientName: sub.customerName || 'Cliente Asaas',
-      status: sub.status,
+      originalStatus,
+      status: originalStatus, // retrocompatível
+      derivedClassification,
+      classificationReason,
+      renewedBySubscriptionId: replacementSub?.id || null,
       isCancelled,
       isExcludedFromProjection: isExcluded,
       alreadyRenewed,
       cycle: sub.cycle || 'MONTHLY',
       value: round2(sub.value),
       valueCents: toCents(sub.value),
-      mrrContribution: fromCents(mrrCents),
-      mrrContributionCents: mrrCents,
+      mrrContribution: fromCents(mrrActiveContributionCents),
+      mrrContributionCents: mrrActiveContributionCents,
+      activeMrrAtRiskContribution: fromCents(activeMrrAtRiskContributionCents),
+      activeMrrAtRiskContributionCents,
+      expiredUnrenewedContribution: fromCents(expiredUnrenewedContributionCents),
+      expiredUnrenewedContributionCents,
       nextDueDate: sub.nextDueDate || null,
       endDate: endRef || null,
       daysUntilEnd,
@@ -813,29 +989,50 @@ export function listSubscriptionsService(args, { core, asaas, requestId }) {
     };
   });
 
-  const filtered = onlyExpiring ? enriched.filter(s => s.isExpiringInWindow) : enriched;
+  const filtered = onlyExpiring
+    ? enriched.filter(s => ['active_renewing_soon', 'active_past_end_date', 'expired_unrenewed'].includes(s.derivedClassification))
+    : enriched;
   filtered.sort((a, b) => (a.daysUntilEnd ?? 9999) - (b.daysUntilEnd ?? 9999));
 
-  const expiringMrrCents = filtered
-    .filter(s => s.isExpiringInWindow)
-    .reduce((sum, s) => sum + s.mrrContributionCents, 0);
+  const countsByClassification = {
+    active_healthy: enriched.filter(s => s.derivedClassification === 'active_healthy').length,
+    active_renewing_soon: enriched.filter(s => s.derivedClassification === 'active_renewing_soon').length,
+    active_past_end_date: enriched.filter(s => s.derivedClassification === 'active_past_end_date').length,
+    expired_unrenewed: enriched.filter(s => s.derivedClassification === 'expired_unrenewed').length,
+    already_renewed: enriched.filter(s => s.derivedClassification === 'already_renewed').length,
+    cancelled: enriched.filter(s => s.derivedClassification === 'cancelled').length
+  };
 
   return {
     metric: 'subscriptions_and_mrr',
+    evaluationDate,
     timezone: DEFAULT_TIMEZONE,
     currency: DEFAULT_CURRENCY,
     asOf: getNowIsoBrt(),
     requestId,
     sourceState: asaas.sourceState || (asaas.configured ? 'synced' : 'asaas_not_configured'),
     lastSyncedAt: asaas.syncedAt || null,
+    mrrDefinition: {
+      activeMrr: 'Soma mensalizada apenas de assinaturas ACTIVE não canceladas e não excluídas.',
+      activeMrrAtRisk: 'Subconjunto do activeMrr com término dentro da janela (active_renewing_soon ou active_past_end_date). Expiradas, canceladas ou já renovadas NUNCA entram aqui.',
+      expiredUnrenewedMonthlyValue: 'Subtotal separado de assinaturas com status EXPIRED sem substituta ativa.'
+    },
     summary: {
-      activeSubscriptionsCount: activeOnly.filter(s => !cancelledSet.has(s.id)).length,
-      totalMrr: fromCents(totalMrrCents),
-      totalMrrCents,
+      activeSubscriptionsCount: countsByClassification.active_healthy + countsByClassification.active_renewing_soon + countsByClassification.active_past_end_date,
+      totalMrr: fromCents(activeMrrCents),
+      totalMrrCents: activeMrrCents,
       windowDays,
-      expiringInWindowCount: filtered.filter(s => s.isExpiringInWindow).length,
-      expiringInWindowMrr: fromCents(expiringMrrCents),
-      expiringInWindowMrrCents: expiringMrrCents
+      activeRenewingInWindowCount: countsByClassification.active_renewing_soon + countsByClassification.active_past_end_date,
+      activeMrrAtRisk: fromCents(activeMrrAtRiskCents),
+      activeMrrAtRiskCents,
+      expiredUnrenewedCount: countsByClassification.expired_unrenewed,
+      expiredUnrenewedMonthlyValue: fromCents(expiredUnrenewedMonthlyCents),
+      expiredUnrenewedMonthlyValueCents: expiredUnrenewedMonthlyCents,
+      // Aliases retrocompatíveis (agora usando estritamente MRR ativo em risco!)
+      expiringInWindowCount: countsByClassification.active_renewing_soon + countsByClassification.active_past_end_date,
+      expiringInWindowMrr: fromCents(activeMrrAtRiskCents),
+      expiringInWindowMrrCents: activeMrrAtRiskCents,
+      countsByClassification
     },
     subscriptions: filtered
   };
@@ -944,24 +1141,29 @@ export function previewFreelancerClosingService(args, { core, requestId }) {
     status: 'awaiting_payment'
   }, { core, requestId });
 
+  const requestedIds = Array.isArray(args.taskIds) && args.taskIds.length > 0 ? new Set(args.taskIds.map(String)) : null;
+  const eligibleTasks = requestedIds ? listed.tasks.filter(t => requestedIds.has(t.taskId)) : listed.tasks;
+  const selectedHours = Number(eligibleTasks.reduce((s, t) => s + t.hours, 0).toFixed(4));
+  const selectedAmountCents = eligibleTasks.reduce((s, t) => s + t.amountCents, 0);
+
   const byClient = {};
   const byCategory = {};
-  listed.tasks.forEach(t => {
+  eligibleTasks.forEach(t => {
     const ck = t.clientName || 'Sem cliente';
     byClient[ck] = round2((byClient[ck] || 0) + t.hours);
     const cat = t.category || 'Geral';
     byCategory[cat] = round2((byCategory[cat] || 0) + t.hours);
   });
 
-  const totalAmount = listed.summary.totalAmount;
-  const totalHours = listed.summary.totalHours;
+  const totalAmount = fromCents(selectedAmountCents);
+  const totalHours = selectedHours;
   const periodLabel = month || 'Demandas entregues pendentes';
-  const taskLines = listed.tasks.map(t => `• ${t.title} (${t.clientName || 'Interno'}) — ${t.hours}h — R$ ${t.amount.toFixed(2).replace('.', ',')}`);
+  const taskLines = eligibleTasks.map(t => `• ${t.title} (${t.clientName || 'Interno'}) — ${t.hours}h — R$ ${t.amount.toFixed(2).replace('.', ',')}`);
 
   const messageDraft =
     `Olá, ${freela.name.split(' ')[0]}!\n\n` +
     `Segue o fechamento de demandas (${periodLabel}):\n` +
-    `• Quantidade de demandas: ${listed.tasks.length}\n` +
+    `• Quantidade de demandas: ${eligibleTasks.length}\n` +
     `• Total de horas: ${totalHours}h\n` +
     `• Valor total a quitar: R$ ${totalAmount.toFixed(2).replace('.', ',')}\n\n` +
     (taskLines.length > 0 ? `Demandas incluídas:\n${taskLines.join('\n')}` : 'Nenhuma demanda entregue aguardando pagamento.');
@@ -981,10 +1183,16 @@ export function previewFreelancerClosingService(args, { core, requestId }) {
       hourlyRate: round2(freela.hourlyRate)
     },
     period: periodLabel,
-    summary: listed.summary,
+    summary: {
+      tasksCount: eligibleTasks.length,
+      totalHours,
+      unit: 'hours',
+      totalAmount,
+      totalAmountCents: selectedAmountCents
+    },
     hoursByClient: byClient,
     hoursByCategory: byCategory,
-    tasksIncluded: listed.tasks,
+    tasksIncluded: eligibleTasks,
     messageDraft,
     paymentActionDistinction: {
       administrativeRecord: 'Marca as demandas como "paid" no banco (registro administrativo sem movimentação bancária).',

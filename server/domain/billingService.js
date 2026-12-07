@@ -569,11 +569,20 @@ export function getChargeService(args, { core, asaas, requestId }) {
   if (!chargeId) {
     throw new McpDomainError('INVALID_ARGUMENT', 'Informe "chargeId" (ex: asaas:pay_..., extra:..., local_fixed:...).', { statusCode: 400, requestId });
   }
-  // Busca em janela ampla para localizar a cobrança específica
+  // Busca em janela ampla — e se houver pagamento já carregado (ex: lookup direto), expande a janela para incluí-lo!
   const curYm = getCurrentMonthKey();
+  let startDate = `${addMonthsYm(curYm, -13)}-01`;
+  let endDate = getLastDayOfMonth(addMonthsYm(curYm, 12));
+  const rawId = chargeId.startsWith('asaas:') ? chargeId.slice(6) : chargeId;
+  const directMatch = (asaas.payments || []).find(p => p.id === rawId || `asaas:${p.id}` === chargeId);
+  if (directMatch) {
+    const dRef = String(directMatch.dueDate || directMatch.originalDueDate || directMatch.paymentDate || '').slice(0, 10);
+    if (dRef && dRef < startDate) startDate = dRef;
+    if (dRef && dRef > endDate) endDate = dRef;
+  }
   const wideArgs = {
-    startDate: `${addMonthsYm(curYm, -13)}-01`,
-    endDate: getLastDayOfMonth(addMonthsYm(curYm, 12)),
+    startDate,
+    endDate,
     includeOffAsaas: true,
     includeProjectedSubscriptions: true,
     includeVoided: true

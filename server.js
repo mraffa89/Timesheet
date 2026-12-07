@@ -1495,6 +1495,19 @@ export async function handleApiRequest(req, res) {
     return;
   }
 
+  if (req.method === 'GET' && cleanUrl.startsWith('/api/mcp/artifacts/')) {
+    try {
+      await mcpHandlers.handleArtifactDownload(req, res, cleanUrl);
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: false,
+        error: { code: err.code || 'ARTIFACT_ERROR', message: err.message || 'Erro ao baixar artefato MCP.' }
+      }));
+    }
+    return;
+  }
+
   if (cleanUrl.startsWith('/api/ai/')) {
     try {
       await mcpHandlers.handleAiRestRequest(req, res, fullUrl);
