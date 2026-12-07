@@ -65,6 +65,10 @@ export default function LoginScreen({ onLogin, companyInfo, freelancers = [] }) 
           setErrorMessage(authData.error || 'Muitas tentativas de login. Aguarde alguns minutos.');
           return;
         }
+        if (authRes.status === 401 && authData.reason === 'wrong_password') {
+          setErrorMessage(authData.error || 'A senha informada está incorreta para a conta de Administrador.');
+          return;
+        }
       } catch (backendAuthErr) {
         console.warn('Backend de autenticação indisponível, verificando acesso de prestador:', backendAuthErr);
       }

@@ -3,6 +3,15 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.11.1',
+    date: '07/12/2026',
+    title: 'Migração Automática do Cofre AES-256 ao Ativar SESSION_SECRET',
+    changes: [
+      'Adicionada rotação automática transparente no backend: ao ativar SESSION_SECRET no servidor, a senha de administrador e a chave Asaas criptografadas anteriormente são descriptografadas da chave legada e re-criptografadas automaticamente com o novo SESSION_SECRET (sem travar o login).',
+      'Corrigida a mensagem de erro na tela de login para diferenciar corretamente senha incorreta de usuário inexistente.'
+    ]
+  },
+  {
     version: '1.11.0',
     date: '07/12/2026',
     title: 'Blindagem de Segurança Asaas (100% Backend, Zero Exposição no Navegador)',

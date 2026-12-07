@@ -26,6 +26,11 @@ function getServerSupabase() {
 // Segurança: Sessão Admin HttpOnly (HMAC-SHA256) + Cofre AES-256-GCM
 // ═══════════════════════════════════════════════════════════════
 
+function getLegacyFallbackKey(purpose) {
+  const baseSecret = `${process.env.SUPABASE_SERVICE_ROLE_KEY || DEFAULT_SUPABASE_ANON_KEY}|${DEFAULT_SUPABASE_URL}`.trim();
+  return crypto.createHash('sha256').update(`${purpose}:${baseSecret}`).digest();
+}
+
 function getDerivedKey(purpose) {
   const baseSecret = (
     process.env.SESSION_SECRET ||
@@ -46,23 +51,41 @@ export function encryptSecret(plaintext) {
   return `enc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
-export function decryptSecret(stored) {
+function decryptWithSpecificKey(raw, key) {
+  const parts = raw.split(':');
+  if (parts.length !== 5) return '';
+  const [, , ivHex, tagHex, dataHex] = parts;
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  const decrypted = Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]);
+  return decrypted.toString('utf8').trim();
+}
+
+export function decryptSecretWithMeta(stored) {
   const raw = String(stored || '').trim();
-  if (!raw) return '';
-  if (!raw.startsWith('enc:v1:')) return raw;
+  if (!raw) return { value: '', usedLegacyKey: false };
+  if (!raw.startsWith('enc:v1:')) return { value: raw, usedLegacyKey: false };
+
+  const primaryKey = getDerivedKey('raffa-vault-aes256gcm-v1');
   try {
-    const parts = raw.split(':');
-    if (parts.length !== 5) return '';
-    const [, , ivHex, tagHex, dataHex] = parts;
-    const key = getDerivedKey('raffa-vault-aes256gcm-v1');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
-    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-    const decrypted = Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]);
-    return decrypted.toString('utf8').trim();
-  } catch (err) {
-    console.error('[Vault] Falha ao descriptografar segredo:', err.message);
-    return '';
+    return { value: decryptWithSpecificKey(raw, primaryKey), usedLegacyKey: false };
+  } catch (_) {
+    // Se SESSION_SECRET/VAULT_SECRET acabou de ser ativada, tenta descriptografar com a chave legada para re-criptografar automaticamente
+    if (process.env.SESSION_SECRET || process.env.VAULT_SECRET) {
+      try {
+        const legacyKey = getLegacyFallbackKey('raffa-vault-aes256gcm-v1');
+        const val = decryptWithSpecificKey(raw, legacyKey);
+        if (val) return { value: val, usedLegacyKey: true };
+      } catch (legacyErr) {
+        console.error('[Vault] Falha ao descriptografar segredo (chave atual e legada):', legacyErr.message);
+      }
+    }
+    return { value: '', usedLegacyKey: false };
   }
+}
+
+export function decryptSecret(stored) {
+  return decryptSecretWithMeta(stored).value;
 }
 
 export function maskSecretToken(token) {
@@ -256,8 +279,18 @@ export async function resolveAsaasConfigOnServer() {
 
   const encToken = String(cloudSettings.raffa_asaas_token_enc_v1 || '').trim();
   if (encToken) {
-    const decrypted = decryptSecret(encToken);
+    const { value: decrypted, usedLegacyKey } = decryptSecretWithMeta(encToken);
     if (decrypted) {
+      // Re-criptografa automaticamente com o novo SESSION_SECRET quando detecta chave legada
+      if (usedLegacyKey) {
+        try {
+          const db = getServerSupabase();
+          await db.from('system_settings').upsert([
+            { key: 'raffa_asaas_token_enc_v1', value: encryptSecret(decrypted), updated_at: new Date().toISOString() }
+          ], { onConflict: 'key' });
+          console.log('[Asaas Security] Cofre Asaas re-criptografado automaticamente com SESSION_SECRET.');
+        } catch (_) {}
+      }
       // Remove eventual resquício legado em texto puro
       if (cloudSettings.raffa_asaas_token) {
         try {
@@ -1307,8 +1340,22 @@ export async function handleApiRequest(req, res) {
       if (!storedEmail || !storedPass) {
         const dbSettings = await getServerSettingsMap(['raffa_auth_email', 'raffa_auth_pass', 'raffa_auth_pass_enc_v1']);
         storedEmail = storedEmail || String(dbSettings.raffa_auth_email || 'contato@matheusraffa.com.br').trim().toLowerCase();
-        const encPass = dbSettings.raffa_auth_pass_enc_v1 ? decryptSecret(dbSettings.raffa_auth_pass_enc_v1) : '';
+        const encMeta = dbSettings.raffa_auth_pass_enc_v1
+          ? decryptSecretWithMeta(dbSettings.raffa_auth_pass_enc_v1)
+          : { value: '', usedLegacyKey: false };
+        const encPass = encMeta.value;
         storedPass = storedPass || encPass || String(dbSettings.raffa_auth_pass || 'admin123').trim();
+
+        // Re-criptografa automaticamente com o novo SESSION_SECRET se foi criptografada antes da variável ser definida
+        if (encMeta.usedLegacyKey && encPass) {
+          try {
+            const db = getServerSupabase();
+            await db.from('system_settings').upsert([
+              { key: 'raffa_auth_pass_enc_v1', value: encryptSecret(encPass), updated_at: new Date().toISOString() }
+            ], { onConflict: 'key' });
+            console.log('[Auth Security] Senha de administrador re-criptografada automaticamente com SESSION_SECRET.');
+          } catch (_) {}
+        }
 
         // Migra senha legada em texto puro para cofre criptografado automaticamente
         if (!encPass && dbSettings.raffa_auth_pass) {
@@ -1330,7 +1377,13 @@ export async function handleApiRequest(req, res) {
       if (!emailMatches || !passMatches) {
         recordFailedLogin(clientIp);
         res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ authenticated: false, error: 'Credenciais inválidas.' }));
+        res.end(JSON.stringify({
+          authenticated: false,
+          reason: emailMatches ? 'wrong_password' : 'not_admin',
+          error: emailMatches
+            ? 'A senha informada está incorreta para a conta de Administrador.'
+            : 'Credenciais inválidas.'
+        }));
         return;
       }
 
