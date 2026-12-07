@@ -402,13 +402,18 @@ async function getServerSettingsMap(keys) {
  * 2. Cofre criptografado AES-256-GCM (raffa_asaas_token_enc_v1)
  * 3. Migração transparente única de raffa_asaas_token legado -> criptografa e apaga o texto puro
  */
-export async function resolveAsaasConfigOnServer() {
-  const envToken = String(process.env.ASAAS_API_KEY || '').trim();
-  const envModeOverride = String(process.env.ASAAS_ENV || '').trim().toLowerCase();
+export async function resolveAsaasConfigOnServer({
+  readOnly = false,
+  envObj = process.env,
+  settingsLoader = getServerSettingsMap,
+  dbFactory = getServerSupabase
+} = {}) {
+  const envToken = String(envObj.ASAAS_API_KEY || '').trim();
+  const envModeOverride = String(envObj.ASAAS_ENV || '').trim().toLowerCase();
 
   let cloudSettings = {};
   try {
-    cloudSettings = await getServerSettingsMap([
+    cloudSettings = await settingsLoader([
       'raffa_asaas_token_enc_v1',
       'raffa_asaas_token',
       'raffa_asaas_env'
@@ -424,10 +429,10 @@ export async function resolveAsaasConfigOnServer() {
   );
 
   if (envToken) {
-    // Se houver chave em texto puro legada no banco, apaga automaticamente por segurança
-    if (cloudSettings.raffa_asaas_token) {
+    // Em modo administrativo (readOnly=false), apaga eventual chave legada em texto puro; em leitura MCP/IA (readOnly=true), 0 escritas!
+    if (!readOnly && cloudSettings.raffa_asaas_token) {
       try {
-        const db = getServerSupabase();
+        const db = dbFactory();
         await db.from('system_settings').delete().eq('key', 'raffa_asaas_token');
       } catch (_) {}
     }
@@ -442,20 +447,18 @@ export async function resolveAsaasConfigOnServer() {
   if (encToken) {
     const { value: decrypted, usedLegacyKey } = decryptSecretWithMeta(encToken);
     if (decrypted) {
-      // Re-criptografa automaticamente com o novo SESSION_SECRET quando detecta chave legada
-      if (usedLegacyKey) {
+      if (!readOnly && usedLegacyKey) {
         try {
-          const db = getServerSupabase();
+          const db = dbFactory();
           await db.from('system_settings').upsert([
             { key: 'raffa_asaas_token_enc_v1', value: encryptSecret(decrypted), updated_at: new Date().toISOString() }
           ], { onConflict: 'key' });
           console.log('[Asaas Security] Cofre Asaas re-criptografado automaticamente com SESSION_SECRET.');
         } catch (_) {}
       }
-      // Remove eventual resquício legado em texto puro
-      if (cloudSettings.raffa_asaas_token) {
+      if (!readOnly && cloudSettings.raffa_asaas_token) {
         try {
-          const db = getServerSupabase();
+          const db = dbFactory();
           await db.from('system_settings').delete().eq('key', 'raffa_asaas_token');
         } catch (_) {}
       }
@@ -467,24 +470,26 @@ export async function resolveAsaasConfigOnServer() {
     }
   }
 
-  // Migração automática única do token legado para o cofre AES-256-GCM (e limpeza do texto puro)
+  // Em contexto administrativo da UI, migra token legado para cofre; em leitura MCP/IA (readOnly=true), resolução estritamente passiva!
   const legacyPlain = String(cloudSettings.raffa_asaas_token || '').trim();
   if (legacyPlain) {
-    try {
-      const db = getServerSupabase();
-      const encrypted = encryptSecret(legacyPlain);
-      await db.from('system_settings').upsert([
-        { key: 'raffa_asaas_token_enc_v1', value: encrypted, updated_at: new Date().toISOString() }
-      ], { onConflict: 'key' });
-      await db.from('system_settings').delete().eq('key', 'raffa_asaas_token');
-      console.log('[Asaas Security] Token legado migrado automaticamente para o cofre criptografado AES-256-GCM.');
-    } catch (migErr) {
-      console.warn('[Asaas Security] Aviso na migração automática do token:', migErr.message);
+    if (!readOnly) {
+      try {
+        const db = dbFactory();
+        const encrypted = encryptSecret(legacyPlain);
+        await db.from('system_settings').upsert([
+          { key: 'raffa_asaas_token_enc_v1', value: encrypted, updated_at: new Date().toISOString() }
+        ], { onConflict: 'key' });
+        await db.from('system_settings').delete().eq('key', 'raffa_asaas_token');
+        console.log('[Asaas Security] Token legado migrado automaticamente para o cofre criptografado AES-256-GCM.');
+      } catch (migErr) {
+        console.warn('[Asaas Security] Aviso na migração automática do token:', migErr.message);
+      }
     }
     return {
       token: legacyPlain,
       env: resolvedEnv,
-      source: 'vault'
+      source: readOnly ? 'legacy_plaintext' : 'vault'
     };
   }
 
@@ -1444,7 +1449,7 @@ const mcpHandlers = createMcpAndAiHandlers({
   encryptSecret,
   decryptSecretWithMeta,
   maskSecretToken,
-  resolveAsaasConfigOnServer,
+  resolveAsaasConfigOnServer: () => resolveAsaasConfigOnServer({ readOnly: true }),
   requireAdminSession,
   readRawBodyBuffer
 });

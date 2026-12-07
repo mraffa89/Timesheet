@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createMcpAndAiHandlers } from '../mcpServer.js';
+import { resolveAsaasConfigOnServer, encryptSecret } from '../server.js';
 
 /**
  * Testa o adaptador REAL de banco (sem testDataProvider!) usando um simulador fiel do cliente Supabase:
@@ -10,7 +11,8 @@ import { createMcpAndAiHandlers } from '../mcpServer.js';
  * 4) resolveMcpIdentities com usedLegacyKey=true -> ZERO chamadas de upsert/insert/update/delete!
  */
 async function run() {
-  const PAGE_LIMIT = 1000;
+  // Simula PostgREST com max_rows MENOR que 1000 (ex: 300 linhas por resposta!) para provar avanço por chunk.length!
+  let serverPageCap = 300;
   const writeAttempts = [];
   const requestedSettingKeys = new Set();
   let failTable = null;
@@ -60,10 +62,10 @@ async function run() {
         });
       }
       if (state.range) {
-        rows = rows.slice(state.range[0], state.range[1] + 1);
+        const sliced = rows.slice(state.range[0], state.range[1] + 1);
+        rows = sliced.slice(0, serverPageCap);
       } else {
-        // PostgREST padrão trunca em 1000 linhas se range() não for chamado!
-        rows = rows.slice(0, PAGE_LIMIT);
+        rows = rows.slice(0, serverPageCap);
       }
       return { data: rows, error: null };
     };
@@ -174,7 +176,68 @@ async function run() {
     // 5. ZERO escritas/upserts no banco durante resolução de identidade com chave legada!
     assert.equal(writeAttempts.length, 0, `Leitura MCP não pode disparar escrita/upsert no banco (observado: ${writeAttempts.length})`);
 
-    console.log('\n✅ ADAPTADOR REAL SUPABASE (SIMULADOR FIEL 1005 LINHAS): PAGINAÇÃO, ERROS, IMPORTS KEY E ZERO-WRITE PASSARAM!\n');
+    // 6. Exceder maxPages dispara PAGINATION_COVERAGE_LIMIT_EXCEEDED (nunca trunca silenciosamente!)
+    const prevMaxPages = process.env.MCP_DB_MAX_PAGES;
+    process.env.MCP_DB_MAX_PAGES = '2'; // 2 páginas x 300 = 600 < 1005 -> deve falhar explicitamente!
+    try {
+      const truncErr = await call('get_timesheet_report', { month: '2026-12' });
+      assert.equal(truncErr.isError, true);
+      assert.equal(truncErr.payload.error.code, 'PAGINATION_COVERAGE_LIMIT_EXCEEDED');
+    } finally {
+      if (prevMaxPages === undefined) delete process.env.MCP_DB_MAX_PAGES;
+      else process.env.MCP_DB_MAX_PAGES = prevMaxPages;
+    }
+
+    // 7. resolveAsaasConfigOnServer({ readOnly: true }) em cenários env / cofre / legado: ZERO DELETE/UPSERT!
+    const asaasWrites = [];
+    const mockDb = () => ({
+      from: t => ({
+        upsert: async () => { asaasWrites.push({ t, op: 'upsert' }); return { error: null }; },
+        delete: () => ({ eq: async () => { asaasWrites.push({ t, op: 'delete' }); return { error: null }; } })
+      })
+    });
+
+    // 7a. env + resquício legado -> readOnly=true retorna source='env' com 0 escritas
+    const rEnv = await resolveAsaasConfigOnServer({
+      readOnly: true,
+      envObj: { ASAAS_API_KEY: 'dummy_env_key', ASAAS_ENV: 'sandbox' },
+      settingsLoader: async () => ({ raffa_asaas_token: 'dummy_legacy_plain', raffa_asaas_env: 'sandbox' }),
+      dbFactory: mockDb
+    });
+    assert.equal(rEnv.source, 'env');
+    assert.equal(asaasWrites.length, 0);
+
+    // 7b. cofre criptografado + resquício legado -> readOnly=true retorna source='vault' com 0 escritas
+    const rVault = await resolveAsaasConfigOnServer({
+      readOnly: true,
+      envObj: {},
+      settingsLoader: async () => ({ raffa_asaas_token_enc_v1: encryptSecret('dummy_vault_key'), raffa_asaas_token: 'dummy_legacy_plain' }),
+      dbFactory: mockDb
+    });
+    assert.equal(rVault.source, 'vault');
+    assert.equal(asaasWrites.length, 0);
+
+    // 7c. somente legado texto puro -> readOnly=true retorna source='legacy_plaintext' com 0 escritas
+    const rLegacy = await resolveAsaasConfigOnServer({
+      readOnly: true,
+      envObj: {},
+      settingsLoader: async () => ({ raffa_asaas_token: 'dummy_legacy_only' }),
+      dbFactory: mockDb
+    });
+    assert.equal(rLegacy.source, 'legacy_plaintext');
+    assert.equal(asaasWrites.length, 0);
+
+    // 7d. contexto administrativo UI (readOnly=false) -> preserva migração automática (upsert + delete)
+    const rAdminMig = await resolveAsaasConfigOnServer({
+      readOnly: false,
+      envObj: {},
+      settingsLoader: async () => ({ raffa_asaas_token: 'dummy_legacy_only' }),
+      dbFactory: mockDb
+    });
+    assert.equal(rAdminMig.source, 'vault');
+    assert.equal(asaasWrites.length, 2, 'Contexto admin da UI deve preservar migração upsert + delete');
+
+    console.log('\n✅ ADAPTADOR REAL SUPABASE (max_rows=300, 1005 LINHAS, PAGINATION LIMIT & ASAAS PASSIVO): TUDO PASSOU!\n');
   } finally {
     await new Promise(r => server.close(r));
   }

@@ -864,20 +864,38 @@ export function createMcpAndAiHandlers({
     return { clientIp, identity: matched };
   }
 
-  async function fetchAllPaginatedRows(db, table, { orderBy = 'id', ascending = true, pageSize = 1000, maxPages = 50, requestId = null } = {}) {
+  async function fetchAllPaginatedRows(db, table, { orderBy = 'id', ascending = true, pageSize = 1000, maxPages = Number(process.env.MCP_DB_MAX_PAGES || 50), requestId = null } = {}) {
     const all = [];
+    let offset = 0;
     for (let page = 0; page < maxPages; page++) {
-      const from = page * pageSize;
-      const to = from + pageSize - 1;
       let q = db.from(table).select('*').order(orderBy, { ascending });
       if (orderBy !== 'id') q = q.order('id', { ascending: true });
-      const res = typeof q.range === 'function' ? await q.range(from, to) : await q;
+      const hasRange = typeof q.range === 'function';
+      const res = hasRange ? await q.range(offset, offset + pageSize - 1) : await q;
       if (res.error) {
         throw new McpDomainError('DATABASE_SOURCE_ERROR', `Falha ao ler ${table}: ${res.error.message}`, { statusCode: 502, retryable: true, requestId });
       }
       const chunk = Array.isArray(res.data) ? res.data : [];
+      if (chunk.length === 0) {
+        return all;
+      }
       all.push(...chunk);
-      if (typeof q.range !== 'function' || chunk.length < pageSize) break;
+      offset += chunk.length;
+      if (!hasRange) return all;
+    }
+    // Se atingiu maxPages sem receber página vazia, verifica se ainda há mais linhas -> erro explícito (NUNCA trunca silenciosamente!)
+    let probeQ = db.from(table).select('*').order(orderBy, { ascending });
+    if (orderBy !== 'id') probeQ = probeQ.order('id', { ascending: true });
+    const probeRes = typeof probeQ.range === 'function' ? await probeQ.range(offset, offset) : { data: [] };
+    if (probeRes.error) {
+      throw new McpDomainError('DATABASE_SOURCE_ERROR', `Falha ao verificar cobertura de ${table}: ${probeRes.error.message}`, { statusCode: 502, retryable: true, requestId });
+    }
+    if ((probeRes.data || []).length > 0) {
+      throw new McpDomainError(
+        'PAGINATION_COVERAGE_LIMIT_EXCEEDED',
+        `A tabela "${table}" excedeu o limite de ${maxPages} páginas (${all.length} registros lidos). Leitura interrompida para evitar truncagem silenciosa.`,
+        { statusCode: 502, retryable: false, requestId, details: { table, rowsRead: all.length, maxPages } }
+      );
     }
     return all;
   }
