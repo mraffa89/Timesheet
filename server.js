@@ -2,6 +2,7 @@ import http from 'http';
 import crypto from 'crypto';
 import nodemailer from 'nodemailer';
 import { createClient } from '@supabase/supabase-js';
+import { createMcpAndAiHandlers } from './mcpServer.js';
 
 const PORT = process.env.SMTP_SERVER_PORT || 3001;
 const BACKEND_USER_AGENT = 'MatheusRaffa-Timesheet-Backend/1.11.0 (Node.js)';
@@ -1437,10 +1438,21 @@ export async function runFinancialWhatsAppAlerts({ force = false } = {}) {
   };
 }
 
+const mcpHandlers = createMcpAndAiHandlers({
+  getServerSupabase,
+  getServerSettingsMap,
+  encryptSecret,
+  decryptSecretWithMeta,
+  maskSecretToken,
+  resolveAsaasConfigOnServer,
+  requireAdminSession,
+  readRawBodyBuffer
+});
+
 export async function handleApiRequest(req, res) {
   const fullUrl = req.url || '/';
   const cleanUrl = fullUrl.split('?')[0];
-  const isExternalWebhook = cleanUrl === '/api/fiscal/iss-rates';
+  const isExternalWebhook = cleanUrl === '/api/fiscal/iss-rates' || cleanUrl === '/api/mcp' || cleanUrl.startsWith('/api/ai/');
   setCors(res, { allowWildcard: isExternalWebhook });
 
   if (req.method === 'OPTIONS') {
@@ -1453,6 +1465,43 @@ export async function handleApiRequest(req, res) {
   if (req.method === 'GET' && cleanUrl === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', service: 'timesheet-secure-backend' }));
+    return;
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // 0. API REST (IA) & Model Context Protocol (MCP) — Somente Leitura
+  // ═══════════════════════════════════════════════════════════════
+  if (cleanUrl === '/api/mcp/config') {
+    try {
+      await mcpHandlers.handleMcpAdminConfig(req, res, cleanUrl);
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao gerenciar configuração MCP.' }));
+    }
+    return;
+  }
+
+  if (cleanUrl === '/api/mcp') {
+    try {
+      await mcpHandlers.handleMcpProtocolRequest(req, res);
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        error: { code: err.statusCode === 401 ? -32001 : -32000, message: err.message || 'Erro MCP.' },
+        id: null
+      }));
+    }
+    return;
+  }
+
+  if (cleanUrl.startsWith('/api/ai/')) {
+    try {
+      await mcpHandlers.handleAiRestRequest(req, res, fullUrl);
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message || 'Erro na API de IA.' }));
+    }
     return;
   }
 

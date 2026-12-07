@@ -40,6 +40,7 @@ import {
 import Dashboard from './components/Dashboard';
 import { DEFAULT_REVENUE_CATEGORIES, DEFAULT_EXPENSE_CATEGORIES } from './components/ExtraRevenueModal';
 import UserManagementPanel from './components/UserManagementPanel';
+import ApiMcpPanel from './components/ApiMcpPanel';
 import ClientManager from './components/ClientManager';
 import TimesheetTable from './components/TimesheetTable';
 import InvoiceView from './components/InvoiceView';
@@ -2029,7 +2030,8 @@ function App() {
                     { id: 'categorias', label: 'Categorias' },
                     { id: 'banco', label: 'Banco (Supabase)' },
                     { id: 'asaas', label: 'Asaas & Fiscal' },
-                    { id: 'mensageria', label: 'E-mail & WhatsApp' }
+                    { id: 'mensageria', label: 'E-mail & WhatsApp' },
+                    { id: 'api_mcp', label: 'API & MCP (IA)' }
                   ].map(sub => (
                     <li key={sub.id}>
                       <button
@@ -2283,7 +2285,8 @@ function App() {
                     { id: 'categorias', label: 'Categorias' },
                     { id: 'banco', label: 'Banco (Supabase)' },
                     { id: 'asaas', label: 'Asaas & Fiscal' },
-                    { id: 'mensageria', label: 'E-mail & WhatsApp' }
+                    { id: 'mensageria', label: 'E-mail & WhatsApp' },
+                    { id: 'api_mcp', label: 'API & MCP (IA)' }
                   ].map(sub => (
                     <button
                       key={sub.id}
@@ -3790,6 +3793,13 @@ function App() {
                   </div>
                 </div>
                   </>
+                )}
+
+                {/* SEÇÃO 7: API REST & SERVIDOR MCP (IA) */}
+                {settingsSubTab === 'api_mcp' && (
+                  <div className="md:col-span-2">
+                    <ApiMcpPanel />
+                  </div>
                 )}
 
                 {/* Reset System Card (na aba Empresa & Geral) */}

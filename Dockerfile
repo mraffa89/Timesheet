@@ -28,8 +28,9 @@ COPY --from=build /app/dist /usr/share/nginx/html
 # Copy pre-installed node_modules from build stage (instant & avoids npm compilation in alpine)
 COPY --from=build /app/node_modules /app/node_modules
 COPY package*.json ./
-# Copy Node.js SMTP backend server
+# Copy Node.js backend & MCP server
 COPY server.js /app/server.js
+COPY mcpServer.js /app/mcpServer.js
 
 # Copy custom Nginx configuration
 COPY nginx.conf /etc/nginx/conf.d/default.conf

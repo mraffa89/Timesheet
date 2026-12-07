@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.13.0',
+    date: '07/12/2026',
+    title: 'Servidor MCP (Model Context Protocol) & API REST Somente Leitura para Agentes de IA',
+    changes: [
+      'Novo servidor MCP Streamable HTTP (/api/mcp) e API REST (/api/ai/*) 100% somente leitura, permitindo conectar Claude, Codex, Gemini ou n8n ao Timesheet e Financeiro para perguntas e insights em tempo real.',
+      '7 ferramentas analíticas prontas: visão executiva mensal, clientes, horas do timesheet, rentabilidade (R$/h), fluxo de caixa histórico/projetado, alertas (atrasos e renovações) e despesas/freelancers.',
+      'Blindagem completa: chave dedicada 256-bit armazenada criptografada em AES-256-GCM no backend (ou via MCP_API_KEY), bloqueio de chave na URL, rate-limit por IP (60 req/min), auditoria de uso e painel dedicado em Configurações → API & MCP (IA) com snippets prontos.'
+    ]
+  },
+  {
     version: '1.12.0',
     date: '07/12/2026',
     title: 'Gestão de Usuários com Permissões por Tela, Submenus em Configurações e Status de Integrações',
