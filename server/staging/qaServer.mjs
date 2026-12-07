@@ -311,6 +311,12 @@ export function createQaDataset() {
           { id: 'exp_qa_31', description: 'Despesa Limite 31/12', category: 'Operacional', amount: 220, date: '2026-12-31', startMonth: '2026-12', recurrence: 'once' },
           // Despesa recorrente que exige arredondamento (R$ 100,00 / 31 dias = R$ 3,225806.../dia)
           { id: 'exp_qa_rec_round', description: 'Software Recorrente Arredondamento', category: 'Software', amount: 100, startMonth: '2026-01', recurrence: 'monthly' },
+          // Despesa recorrente com vigência explícita (nov/2026 até jan/2027)
+          { id: 'exp_qa_rec_vigencia', description: 'Licença Vigência Nov-Jan', category: 'Software', amount: 300, startMonth: '2026-11', endMonth: '2027-01', recurrence: 'monthly' },
+          // Despesa por período (2 parcelas: dez/2026 e jan/2027)
+          { id: 'exp_qa_period_2m', description: 'Parcelamento 2x Dez-Jan', category: 'Operacional', amount: 250, startMonth: '2026-12', monthsCount: 2, recurrence: 'period' },
+          // Despesa pausada/inativa (NUNCA deve entrar)
+          { id: 'exp_qa_paused', description: 'Despesa Pausada QA', category: 'Operacional', amount: 999, startMonth: '2026-01', recurrence: 'monthly', isActive: false },
           // Despesa recorrente mensal padrão
           { id: 'exp_qa_rec_infra', description: 'Infraestrutura Mensal QA', category: 'Infraestrutura', amount: 620, startMonth: '2026-01', recurrence: 'monthly' }
         ],
@@ -412,6 +418,21 @@ export function createQaDataset() {
             dateCreated: '2026-11-28',
             description: 'Competência 11/2026 - Fronteira de Mês',
             invoiceUrl: 'https://sandbox.asaas.invalid/i/pay_qa_boundary_nov_dec_jan'
+          },
+          // Fronteira ampla: competência out/2026, vencimento jan/2027 (90 dias depois!)
+          {
+            id: 'pay_qa_wide_gap_oct_jan',
+            customer: 'cus_qa_fat',
+            value: 2400,
+            netValue: 2390,
+            status: 'PENDING',
+            billingType: 'BOLETO',
+            dueDate: '2027-01-15',
+            originalDueDate: '2027-01-15',
+            paymentDate: null,
+            dateCreated: '2026-10-25',
+            description: 'Competência 10/2026 - Vencimento Longo 90d',
+            invoiceUrl: 'https://sandbox.asaas.invalid/i/pay_qa_wide_gap_oct_jan'
           },
           // Item 10: Pagador sem vínculo no cadastro local
           {
@@ -538,6 +559,16 @@ export function createQaDataset() {
         excludedSubs: [],
         cancelledSubs: [],
         boardMap: {},
+        planywayImports: [
+          {
+            importId: 'imp_b_persisted_1',
+            fileName: 'planyway-b.csv',
+            insertedCount: 2,
+            insertedEntryIds: ['ent_b_1'],
+            totalHoursInserted: 10,
+            importedAt: '2026-12-05T10:00:00-03:00'
+          }
+        ],
         settingsMap: { raffa_default_hourly_rate: 200 }
       },
       asaas: {

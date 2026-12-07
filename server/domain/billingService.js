@@ -53,11 +53,40 @@ function resolvePeriodRange(args = {}) {
  * Constrói o conjunto unificado de cobranças + receitas fora do Asaas + projeções deduplicadas
  * para o período e filtros solicitados.
  */
+/**
+ * Resolve a competência confiável de uma cobrança:
+ * 1) Campo explícito `competenceMonth` (YYYY-MM) no registro/vínculo
+ * 2) Padrão explícito na descrição (ex: "Competência 11/2026", "Ref. 11/2026", "11/2026", "2026-11")
+ * 3) Fallback explícito para `dueDate` (YYYY-MM), sinalizado como `due_date_fallback` (NUNCA somado ao confirmado sem opt-in!)
+ */
+export function resolveChargeCompetence(p) {
+  const explicit = String(p?.competenceMonth || p?.competence || '').trim();
+  if (/^\d{4}-\d{2}$/.test(explicit)) {
+    return { competenceMonth: explicit, competenceSource: 'explicit_field', competenceConfidence: 'high' };
+  }
+  const desc = String(p?.description || '');
+  const mBr = desc.match(/\b(0?[1-9]|1[0-2])\/(20\d{2})\b/);
+  if (mBr) {
+    const mm = String(mBr[1]).padStart(2, '0');
+    return { competenceMonth: `${mBr[2]}-${mm}`, competenceSource: 'description_parsed', competenceConfidence: 'high' };
+  }
+  const mIso = desc.match(/\b(20\d{2})-(0[1-9]|1[0-2])\b/);
+  if (mIso) {
+    return { competenceMonth: `${mIso[1]}-${mIso[2]}`, competenceSource: 'description_parsed', competenceConfidence: 'high' };
+  }
+  const dueYm = p?.dueDate ? String(p.dueDate).slice(0, 7) : null;
+  if (dueYm && /^\d{4}-\d{2}$/.test(dueYm)) {
+    return { competenceMonth: dueYm, competenceSource: 'due_date_fallback', competenceConfidence: 'fallback' };
+  }
+  return { competenceMonth: null, competenceSource: 'unavailable', competenceConfidence: 'none' };
+}
+
 export function buildUnifiedCharges({ args = {}, core, asaas, includeLinks = false }) {
   const todayIso = getTodayIsoBrt();
   const currentYm = getCurrentMonthKey();
   const period = resolvePeriodRange(args);
   const dateBasis = ['due_date', 'payment_date', 'competence'].includes(args.dateBasis) ? args.dateBasis : 'due_date';
+  const includeEstimatedCompetence = Boolean(args.includeEstimatedCompetence);
   const includeOffAsaas = args.includeOffAsaas !== false;
   const includeProjected = args.includeProjectedSubscriptions !== false;
   const includeVoided = Boolean(args.includeVoided);
@@ -80,6 +109,7 @@ export function buildUnifiedCharges({ args = {}, core, asaas, includeLinks = fal
   });
 
   const allItems = [];
+  const unconfirmedCompetenceRecords = [];
   const emittedSubMonths = new Set();
   const emittedCustFuture = new Set();
 
@@ -94,11 +124,47 @@ export function buildUnifiedCharges({ args = {}, core, asaas, includeLinks = fal
       if (p.customer && dueYm >= currentYm) emittedCustFuture.add(`${p.customer}___${dueYm}`);
     }
 
-    const refDate = dateBasis === 'payment_date'
-      ? (p.paymentDate || p.creditDate || '')
-      : (p.dueDate || '');
+    const compInfo = resolveChargeCompetence(p);
+    const isReliableCompetence = compInfo.competenceConfidence === 'high';
+    let inPeriod = false;
+    let isEstimatedCompetence = false;
 
-    if (!refDate || refDate < period.startDate || refDate > period.endDate) return;
+    if (dateBasis === 'competence') {
+      if (isReliableCompetence) {
+        inPeriod = Boolean(compInfo.competenceMonth && period.months.includes(compInfo.competenceMonth));
+      } else {
+        const fallbackYm = p.dueDate ? String(p.dueDate).slice(0, 7) : null;
+        if (fallbackYm && period.months.includes(fallbackYm)) {
+          const resolvedTmp = identityIdx.resolveFromAsaas(p.customer);
+          const faceTmp = toCents(p.value);
+          unconfirmedCompetenceRecords.push({
+            chargeId: `asaas:${p.id}`,
+            providerChargeId: p.id,
+            clientId: resolvedTmp.canonicalClientId,
+            clientName: resolvedTmp.clientName,
+            description: p.description || 'Cobrança Asaas',
+            dueDate: p.dueDate || null,
+            estimatedCompetenceMonth: fallbackYm,
+            competenceSource: compInfo.competenceSource,
+            amount: fromCents(faceTmp),
+            amountCents: faceTmp,
+            reason: 'Sem competência confiável no registro ou descrição; fallback por vencimento excluído do total confirmado (use includeEstimatedCompetence=true para estimativa).'
+          });
+          if (includeEstimatedCompetence) {
+            inPeriod = true;
+            isEstimatedCompetence = true;
+          }
+        }
+      }
+    } else if (dateBasis === 'payment_date') {
+      const payRef = p.paymentDate || p.creditDate || '';
+      inPeriod = Boolean(payRef && payRef >= period.startDate && payRef <= period.endDate);
+    } else {
+      const dueRef = p.dueDate || '';
+      inPeriod = Boolean(dueRef && dueRef >= period.startDate && dueRef <= period.endDate);
+    }
+
+    if (!inPeriod) return;
 
     const resolved = identityIdx.resolveFromAsaas(p.customer);
     const normStatus = normalizeAsaasChargeStatus(p.status);
@@ -142,6 +208,10 @@ export function buildUnifiedCharges({ args = {}, core, asaas, includeLinks = fal
       issueDate: p.dateCreated || null,
       paymentDate: p.paymentDate || null,
       creditDate: p.creditDate || null,
+      competenceMonth: compInfo.competenceMonth,
+      competenceSource: compInfo.competenceSource,
+      competenceConfidence: compInfo.competenceConfidence,
+      isEstimatedCompetence,
       originalStatus: p.status || 'PENDING',
       normalizedStatus: normStatus,
       providerReportedOverdue,
@@ -472,6 +542,17 @@ export function buildUnifiedCharges({ args = {}, core, asaas, includeLinks = fal
       acc.localOnlyCents += item.faceValueCents;
     }
 
+    if (item.competenceSource === 'explicit_field') {
+      acc.compExplicitCount += 1;
+      acc.compConfirmedCents += item.faceValueCents;
+    } else if (item.competenceSource === 'description_parsed') {
+      acc.compParsedCount += 1;
+      acc.compConfirmedCents += item.faceValueCents;
+    } else if (item.competenceSource === 'due_date_fallback') {
+      acc.compFallbackCount += 1;
+      acc.compFallbackCents += item.faceValueCents;
+    }
+
     return acc;
   }, {
     totalChargesCount: 0,
@@ -489,13 +570,31 @@ export function buildUnifiedCharges({ args = {}, core, asaas, includeLinks = fal
     asaasOnlyUnlinkedCount: 0,
     asaasOnlyUnlinkedCents: 0,
     localOnlyCount: 0,
-    localOnlyCents: 0
+    localOnlyCents: 0,
+    compExplicitCount: 0,
+    compParsedCount: 0,
+    compFallbackCount: 0,
+    compConfirmedCents: 0,
+    compFallbackCents: 0
   });
+
+  const unconfirmedCompCents = unconfirmedCompetenceRecords.reduce((s, r) => s + r.amountCents, 0);
 
   return {
     period,
     dateBasis,
+    includeEstimatedCompetence,
     filtered,
+    unconfirmedCompetence: {
+      includedInTotals: includeEstimatedCompetence,
+      count: unconfirmedCompetenceRecords.length,
+      totalAmount: fromCents(unconfirmedCompCents),
+      totalAmountCents: unconfirmedCompCents,
+      records: unconfirmedCompetenceRecords,
+      note: includeEstimatedCompetence
+        ? 'Opt-in ativo (includeEstimatedCompetence=true): registros sem competência confiável incluídos como estimativa por vencimento e detalhados em competenceCoverage.'
+        : 'Registros sem competência confiável foram excluídos do total confirmado. Use includeEstimatedCompetence=true para incluir estimativa por vencimento.'
+    },
     ambiguousCandidates,
     activeDefinitionUsed:
       activeFilter === 'active_asaas'
@@ -521,6 +620,20 @@ export function buildUnifiedCharges({ args = {}, core, asaas, includeLinks = fal
       unlinkedBuckets: {
         asaasOnlyUnlinked: { count: summary.asaasOnlyUnlinkedCount, amount: fromCents(summary.asaasOnlyUnlinkedCents), amountCents: summary.asaasOnlyUnlinkedCents },
         localOnly: { count: summary.localOnlyCount, amount: fromCents(summary.localOnlyCents), amountCents: summary.localOnlyCents }
+      },
+      competenceCoverage: {
+        includeEstimatedCompetence,
+        explicitFieldCount: summary.compExplicitCount,
+        parsedFromDescriptionCount: summary.compParsedCount,
+        fallbackToDueDateCount: summary.compFallbackCount,
+        unconfirmedExcludedCount: includeEstimatedCompetence ? 0 : unconfirmedCompetenceRecords.length,
+        confirmedAmount: fromCents(summary.compConfirmedCents),
+        confirmedAmountCents: summary.compConfirmedCents,
+        estimatedFallbackAmount: fromCents(summary.compFallbackCents),
+        estimatedFallbackAmountCents: summary.compFallbackCents,
+        reliableCoveragePct: (summary.totalChargesCount + (includeEstimatedCompetence ? 0 : unconfirmedCompetenceRecords.length)) > 0
+          ? round2(((summary.compExplicitCount + summary.compParsedCount) / (summary.totalChargesCount + (includeEstimatedCompetence ? 0 : unconfirmedCompetenceRecords.length))) * 100)
+          : 100
       }
     }
   };
@@ -546,6 +659,7 @@ export function listChargesService(args, { core, asaas, requestId }) {
       startDate: built.period.startDate,
       endDate: built.period.endDate,
       dateBasis: built.dateBasis,
+      includeEstimatedCompetence: built.includeEstimatedCompetence,
       source: args.source || 'all',
       status: args.status || 'all',
       linkStatus: args.linkStatus || 'all',
@@ -556,6 +670,7 @@ export function listChargesService(args, { core, asaas, requestId }) {
       search: args.search || null
     },
     summary: built.summary,
+    unconfirmedCompetence: built.unconfirmedCompetence,
     ...(built.ambiguousCandidates.length > 0 ? { ambiguousCandidates: built.ambiguousCandidates } : {}),
     totalItems: page.totalItems,
     returnedCount: page.returnedCount,
@@ -704,6 +819,7 @@ export function getBillingByClientService(args, { core, asaas, requestId }) {
       startDate: built.period.startDate,
       endDate: built.period.endDate,
       dateBasis: built.dateBasis,
+      includeEstimatedCompetence: built.includeEstimatedCompetence,
       source: args.source || 'all',
       status: args.status || 'all',
       linkStatus: args.linkStatus || 'all',
@@ -717,6 +833,7 @@ export function getBillingByClientService(args, { core, asaas, requestId }) {
       clientsCount: allClients.length,
       ...built.summary
     },
+    unconfirmedCompetence: built.unconfirmedCompetence,
     ...(built.ambiguousCandidates.length > 0 ? { ambiguousCandidates: built.ambiguousCandidates } : {}),
     totalItems: page.totalItems,
     returnedCount: page.returnedCount,

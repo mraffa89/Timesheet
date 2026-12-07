@@ -9,7 +9,7 @@
     "lint": "oxlint",
     "preview": "vite preview",
     "mcp:staging": "node server/staging/qaServer.mjs",
-    "test:mcp": "node tests/mcp.test.mjs"
+    "test:mcp": "node tests/mcp.test.mjs && node tests/mcp.supabase.adapter.test.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.110.2",

@@ -56,8 +56,9 @@ import {
 
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 const MCP_SERVER_NAME = 'timesheet-matheus-raffa';
-const MCP_SERVER_VERSION = '2.1.0';
-const BACKEND_USER_AGENT = 'MatheusRaffa-Timesheet-Backend/2.1.0 (Node.js)';
+const MCP_SERVER_VERSION = '2.2.0-readonly';
+const MCP_OPERATION_MODE = 'read_only_enforced';
+const BACKEND_USER_AGENT = 'MatheusRaffa-Timesheet-Backend/2.2.0-readonly (Node.js)';
 const TENANT_ID = 'mhb-raffa';
 
 export const LATENCY_BUDGET_MS = {
@@ -345,6 +346,7 @@ export const MCP_TOOLS = [
         startDate: { type: 'string' },
         endDate: { type: 'string' },
         dateBasis: { type: 'string', enum: ['due_date', 'payment_date', 'competence'] },
+        includeEstimatedCompetence: { type: 'boolean', description: 'Opt-in (padrão false): quando dateBasis=competence, inclui cobranças sem competência confiável usando vencimento como estimativa.' },
         clientId: { type: 'string' },
         search: { type: 'string' },
         status: { type: 'string', enum: ['all', 'paid', 'pending', 'overdue', 'projected', 'extra', 'cancelled', 'refunded'] },
@@ -399,6 +401,7 @@ export const MCP_TOOLS = [
         startDate: { type: 'string' },
         endDate: { type: 'string' },
         dateBasis: { type: 'string', enum: ['due_date', 'payment_date', 'competence'] },
+        includeEstimatedCompetence: { type: 'boolean', description: 'Opt-in (padrão false): quando dateBasis=competence, inclui cobranças sem competência confiável usando vencimento como estimativa.' },
         clientId: { type: 'string' },
         search: { type: 'string' },
         status: { type: 'string', enum: ['all', 'paid', 'pending', 'overdue', 'projected', 'extra', 'cancelled', 'refunded'] },
@@ -541,32 +544,53 @@ export const MCP_TOOLS = [
     }, ['agentIdentity', 'categories', 'integrationsAvailability'])
   },
   {
-    name: 'sync_financial_sources',
+    name: 'get_financial_sources_status',
     requiredScope: 'read',
-    externalEffect: 'external_read',
-    description: '[Sincronização] Atualiza o cache do Asaas no servidor, retornando syncJobId, latência, cobertura e lastSyncedAt.',
+    externalEffect: 'none',
+    description: '[Leitura] Consulta a situação atual das fontes financeiras e operacionais (Supabase, configuração Asaas e janelas em cache no servidor), sem disparar sincronização forçada.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    outputSchema: makeOutputSchema({
+      mode: { type: 'string' },
+      database: { type: 'object' },
+      asaas: { type: 'object' },
+      cachedWindows: { type: 'array' }
+    }, ['mode', 'database', 'asaas', 'cachedWindows'])
+  },
+  {
+    name: 'get_timesheet_entry',
+    requiredScope: 'read',
+    externalEffect: 'none',
+    description: '[Leitura] Recupera um apontamento específico do timesheet pelo entryId, com cliente resolvido e valor calculado.',
     inputSchema: {
       type: 'object',
-      properties: {
-        monthsPast: { type: 'number' },
-        monthsFuture: { type: 'number' }
-      },
+      properties: { entryId: { type: 'string' } },
+      required: ['entryId'],
       additionalProperties: false
     },
     outputSchema: makeOutputSchema({
-      syncJobId: { type: 'string' },
-      sourceState: { type: 'string' },
-      lastSyncedAt: { type: ['string', 'null'] },
-      counts: { type: 'object' }
-    }, ['syncJobId', 'sourceState', 'counts'])
+      entry: { type: 'object' }
+    }, ['entry'])
   },
-
-  // ── Planyway (3 etapas + consulta de resultado) ──────────────
+  {
+    name: 'get_freelancer_task',
+    requiredScope: 'read',
+    externalEffect: 'none',
+    description: '[Leitura] Recupera uma demanda específica de prestador pelo taskId, com prestador, cliente, status de pagamento e referência de comprovante.',
+    inputSchema: {
+      type: 'object',
+      properties: { taskId: { type: 'string' } },
+      required: ['taskId'],
+      additionalProperties: false
+    },
+    outputSchema: makeOutputSchema({
+      task: { type: 'object' }
+    }, ['task'])
+  },
   {
     name: 'analyze_planyway_csv',
     requiredScope: 'read',
     externalEffect: 'none',
-    description: '[Prévia sem gravar] Analisa CSV do Planyway, aplica política explícita de importação parcial (allowPartial padrão false), retorna linhas válidas/duplicadas/inválidas, mappingsHash e previewId.',
+    description: '[Cálculo Puro Somente Leitura] Analisa um CSV do Planyway contra o banco atual (linhas válidas, duplicadas, quadros sem mapeamento e erros), sem guardar prévia nem permitir confirmação.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -574,47 +598,25 @@ export const MCP_TOOLS = [
         csvBase64: { type: 'string' },
         fileName: { type: 'string' },
         boardMappings: { type: 'object' },
-        allowPartial: { type: 'boolean', description: 'Se true, permite confirmar somente linhas válidas mediante seleção explícita.' }
+        allowPartial: { type: 'boolean' }
       },
       additionalProperties: false
     },
     outputSchema: makeOutputSchema({
-      previewId: { type: 'string' },
-      previewVersion: { type: 'string' },
-      mappingsHash: { type: 'string' },
-      readyToConfirm: { type: 'boolean' },
-      blockedReasons: { type: 'array' },
-      summary: { type: 'object' }
-    }, ['previewId', 'previewVersion', 'mappingsHash', 'readyToConfirm', 'summary'])
-  },
-  {
-    name: 'commit_planyway_import',
-    requiredScope: 'write_operational',
-    externalEffect: 'database_write',
-    description: '[Escrita Operacional] Confirma importação Planyway vinculada a previewId + mappingsHash + idempotencyKey. Rejeita prévia se mapeamentos mudaram ou se allowPartial exigir seleção explícita.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        previewId: { type: 'string' },
-        idempotencyKey: { type: 'string' },
-        mappingsHash: { type: 'string', description: 'Hash dos mapeamentos retornado na prévia (impede confirmar prévia obsoleta).' },
-        approvedValidLineNumbers: { type: 'array', items: { type: 'number' }, description: 'Obrigatório quando allowPartial=true e há linhas inválidas.' }
-      },
-      required: ['previewId', 'idempotencyKey'],
-      additionalProperties: false
-    },
-    outputSchema: makeOutputSchema({
-      importId: { type: 'string' },
-      insertedCount: { type: 'number' },
-      insertedEntryIds: { type: 'array' },
-      totalHoursInserted: { type: 'number' }
-    }, ['importId', 'insertedCount', 'insertedEntryIds'])
+      readOnlyCalculation: { type: 'boolean' },
+      commitSupported: { type: 'boolean' },
+      sourceKind: { type: 'string' },
+      summary: { type: 'object' },
+      validRowsPreview: { type: 'array' },
+      duplicateRows: { type: 'array' },
+      invalidRows: { type: 'array' }
+    }, ['readOnlyCalculation', 'commitSupported', 'sourceKind', 'summary'])
   },
   {
     name: 'get_planyway_import_result',
     requiredScope: 'read',
     externalEffect: 'none',
-    description: '[Leitura] Consulta o resultado de uma importação Planyway confirmada pelo importId.',
+    description: '[Leitura] Consulta o resultado de uma importação Planyway existente pelo importId, distinguindo registro persistido real de histórico indisponível.',
     inputSchema: {
       type: 'object',
       properties: { importId: { type: 'string' } },
@@ -623,244 +625,62 @@ export const MCP_TOOLS = [
     },
     outputSchema: makeOutputSchema({
       importId: { type: 'string' },
-      insertedCount: { type: 'number' },
-      insertedEntryIds: { type: 'array' }
-    }, ['importId', 'insertedCount'])
+      sourceKind: { type: 'string' },
+      available: { type: 'boolean' }
+    }, ['importId', 'sourceKind', 'available'])
   },
-
-  // ── Item 6: Operações de Clientes, Horas e Demandas ──────────
-  {
-    name: 'upsert_client',
-    requiredScope: 'write_operational',
-    externalEffect: 'database_write',
-    description: '[Escrita Operacional] Cria ou edita cliente e contrato (com histórico de contrato e detecção de edição concorrente via expectedVersion).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        clientId: { type: 'string', description: 'Omitido para criar novo cliente; informado para editar.' },
-        idempotencyKey: { type: 'string' },
-        expectedVersion: { type: 'number', description: 'Versão atual do registro para controle otimista de concorrência.' },
-        name: { type: 'string' },
-        cnpj: { type: 'string' },
-        email: { type: 'string' },
-        phone: { type: 'string' },
-        contractType: { type: 'string', enum: ['fixed', 'hourly', 'hybrid'] },
-        fixedFee: { type: 'number' },
-        hourlyRate: { type: 'number' },
-        effectiveFrom: { type: 'string', description: 'Vigência da alteração contratual YYYY-MM-DD.' },
-        isActive: { type: 'boolean' },
-        asaasId: { type: 'string', description: 'Vínculo explícito com cliente Asaas.' }
-      },
-      required: ['idempotencyKey'],
-      additionalProperties: false
-    },
-    outputSchema: makeOutputSchema({
-      operation: { type: 'string' },
-      client: { type: 'object' }
-    }, ['operation', 'client'])
-  },
-  {
-    name: 'manage_timesheet_entries',
-    requiredScope: 'write_operational',
-    externalEffect: 'database_write',
-    description: '[Escrita Operacional] Cria, edita (com expectedVersion) ou executa prévia/confirmação em lote (action: create | update | batch_preview | batch_commit) sobre lançamentos de horas.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['create', 'update', 'batch_preview', 'batch_commit'] },
-        idempotencyKey: { type: 'string' },
-        entryId: { type: 'string' },
-        expectedVersion: { type: 'number' },
-        clientId: { type: 'string' },
-        date: { type: 'string' },
-        description: { type: 'string' },
-        category: { type: 'string' },
-        hours: { type: 'number' },
-        billable: { type: 'boolean' },
-        entryIds: { type: 'array', items: { type: 'string' } },
-        patch: { type: 'object' },
-        previewId: { type: 'string' }
-      },
-      required: ['action'],
-      additionalProperties: false
-    },
-    outputSchema: makeOutputSchema({
-      action: { type: 'string' }
-    }, ['action'])
-  },
-  {
-    name: 'manage_freelancer_task',
-    requiredScope: 'write_operational',
-    externalEffect: 'database_write',
-    description: '[Escrita Operacional] Cria ou atualiza demanda de prestador com máquina de estados estrita (pending -> in_progress -> delivered -> paid) e expectedVersion.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['create', 'update'] },
-        idempotencyKey: { type: 'string' },
-        taskId: { type: 'string' },
-        expectedVersion: { type: 'number' },
-        freelancerId: { type: 'string' },
-        clientId: { type: 'string' },
-        title: { type: 'string' },
-        category: { type: 'string' },
-        hours: { type: 'number' },
-        status: { type: 'string', enum: ['pending', 'in_progress', 'delivered', 'paid', 'cancelled'] }
-      },
-      required: ['action'],
-      additionalProperties: false
-    },
-    outputSchema: makeOutputSchema({
-      action: { type: 'string' },
-      task: { type: 'object' }
-    }, ['action', 'task'])
-  },
-
-  // ── Item 7: Demonstrativo PDF, Cobrança Asaas & E-mail ───────
   {
     name: 'preview_invoice_statement',
     requiredScope: 'read',
     externalEffect: 'none',
-    description: '[Prévia — Zero Efeitos Externos] Prepara demonstrativo do cliente, gera artefato PDF recuperável por referência autorizada (pdfArtifactId) e previewId para emissão/envio.',
+    description: '[Cálculo Somente Leitura] Calcula o demonstrativo de faturamento do cliente para um mês (horas faturáveis, mensalidade, receitas extras, composição fiscal), sem preparar confirmação nem gravar estado.',
     inputSchema: {
       type: 'object',
       properties: {
         clientId: { type: 'string' },
+        clientName: { type: 'string' },
         month: { type: 'string' },
         dueDate: { type: 'string' },
         includeFixedFeeInCharge: { type: 'boolean' }
       },
-      required: ['clientId', 'month'],
       additionalProperties: false
     },
     outputSchema: makeOutputSchema({
-      previewId: { type: 'string' },
-      externalEffectsExecuted: { type: 'boolean' },
-      pdfArtifact: { type: 'object' },
-      financialComposition: { type: 'object' },
-      predictedExternalEffects: { type: 'object' }
-    }, ['previewId', 'externalEffectsExecuted', 'financialComposition'])
+      readOnlyCalculation: { type: 'boolean' },
+      commitSupported: { type: 'boolean' },
+      client: { type: 'object' },
+      activities: { type: 'object' },
+      financialComposition: { type: 'object' }
+    }, ['readOnlyCalculation', 'commitSupported', 'client', 'financialComposition'])
   },
-  {
-    name: 'commit_invoice_billing',
-    requiredScope: 'billing_issue',
-    externalEffect: 'external_financial',
-    description: '[Emissão Financeira — Exige billing_issue] Emite cobrança real no Asaas vinculada a previewId + confirmAmountCents + idempotencyKey, com lock de concorrência e reconciliação em caso de perda de resposta após o aceite.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        previewId: { type: 'string' },
-        idempotencyKey: { type: 'string' },
-        confirmAmountCents: { type: 'number' }
-      },
-      required: ['previewId', 'idempotencyKey', 'confirmAmountCents'],
-      additionalProperties: false
-    },
-    outputSchema: makeOutputSchema({
-      providerChargeId: { type: 'string' },
-      providerStatus: { type: 'string' },
-      nfseStatus: { type: 'string' },
-      amountCents: { type: 'number' }
-    }, ['providerChargeId', 'providerStatus', 'amountCents'])
-  },
-  {
-    name: 'commit_invoice_email',
-    requiredScope: 'external_send',
-    externalEffect: 'external_communication',
-    description: '[Envio Externo — Exige external_send] Envia o demonstrativo por e-mail ao destinatário aprovado na prévia (com idempotência e vínculo com a cobrança).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        previewId: { type: 'string' },
-        idempotencyKey: { type: 'string' },
-        chargeId: { type: 'string' },
-        confirmRecipientEmail: { type: 'string' }
-      },
-      required: ['previewId', 'idempotencyKey', 'confirmRecipientEmail'],
-      additionalProperties: false
-    },
-    outputSchema: makeOutputSchema({
-      messageId: { type: 'string' },
-      recipientEmail: { type: 'string' },
-      deliveryStatus: { type: 'string' }
-    }, ['messageId', 'recipientEmail', 'deliveryStatus'])
-  },
-
-  // ── Item 8: Prestadores, Fechamento, Exportação, Registro & Mensagem ──
   {
     name: 'preview_freelancer_closing',
     requiredScope: 'read',
     externalEffect: 'none',
-    description: '[Prévia — Zero Efeitos Externos] Prepara fechamento do prestador (somente entregues não pagas), gera artefatos PDF e CSV recuperáveis e rascunho de mensagem.',
+    description: '[Cálculo Somente Leitura] Calcula o fechamento de prestador (somente demandas entregues não pagas, horas, valores e rascunho de texto), sem preparar confirmação nem gravar estado.',
     inputSchema: {
       type: 'object',
       properties: {
         freelancerId: { type: 'string' },
         freelancerName: { type: 'string' },
-        month: { type: 'string' }
+        month: { type: 'string' },
+        taskIds: { type: 'array', items: { type: 'string' } }
       },
       additionalProperties: false
     },
     outputSchema: makeOutputSchema({
-      previewId: { type: 'string' },
+      readOnlyCalculation: { type: 'boolean' },
+      commitSupported: { type: 'boolean' },
+      freelancer: { type: 'object' },
       summary: { type: 'object' },
-      artifacts: { type: 'object' },
       tasksIncluded: { type: 'array' }
-    }, ['previewId', 'summary', 'artifacts'])
+    }, ['readOnlyCalculation', 'commitSupported', 'freelancer', 'summary'])
   },
-  {
-    name: 'commit_freelancer_payment_record',
-    requiredScope: 'write_operational',
-    externalEffect: 'database_write',
-    description: '[Registro Administrativo — NÃO faz transferência bancária] Marca demandas entregues do fechamento como pagas com referência de comprovante e idempotência.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        previewId: { type: 'string' },
-        idempotencyKey: { type: 'string' },
-        paymentDate: { type: 'string' },
-        receiptRef: { type: 'string' }
-      },
-      required: ['previewId', 'idempotencyKey'],
-      additionalProperties: false
-    },
-    outputSchema: makeOutputSchema({
-      bankTransferExecuted: { type: 'boolean' },
-      paidTasksCount: { type: 'number' },
-      paidAmountCents: { type: 'number' },
-      receiptRef: { type: ['string', 'null'] }
-    }, ['bankTransferExecuted', 'paidTasksCount', 'paidAmountCents'])
-  },
-  {
-    name: 'commit_freelancer_notification',
-    requiredScope: 'external_send',
-    externalEffect: 'external_communication',
-    description: '[Envio Externo — Exige external_send] Envia mensagem de fechamento ao prestador via canal configurado (email ou evolution) com idempotência e trilha de auditoria.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        previewId: { type: 'string' },
-        idempotencyKey: { type: 'string' },
-        channel: { type: 'string', enum: ['email', 'evolution'] },
-        destination: { type: 'string' }
-      },
-      required: ['previewId', 'idempotencyKey', 'channel', 'destination'],
-      additionalProperties: false
-    },
-    outputSchema: makeOutputSchema({
-      channel: { type: 'string' },
-      destination: { type: 'string' },
-      messageId: { type: 'string' },
-      deliveryStatus: { type: 'string' }
-    }, ['channel', 'destination', 'messageId'])
-  },
-
-  // ── Item 9: Trilha de Auditoria ──────────────────────────────
   {
     name: 'get_audit_log',
-    requiredScope: 'write_operational',
+    requiredScope: 'read',
     externalEffect: 'none',
-    description: '[Auditoria] Lista eventos de auditoria do tenant autenticado (ator, operação, requestId, idempotencyKey, resultado — zero segredos).',
+    description: '[Auditoria Somente Leitura] Lista eventos de auditoria do tenant autenticado (ator, operação, requestId, resultado — zero segredos).',
     inputSchema: {
       type: 'object',
       properties: { limit: { type: 'number' } },
@@ -873,6 +693,7 @@ export const MCP_TOOLS = [
   }
 ];
 
+export const ALLOWED_READ_TOOL_NAMES = new Set(MCP_TOOLS.map(t => t.name));
 const TOOL_BY_NAME = new Map(MCP_TOOLS.map(t => [t.name, t]));
 
 // ═══════════════════════════════════════════════════════════════
@@ -1002,18 +823,7 @@ export function createMcpAndAiHandlers({
     } else {
       const enc = String(map.raffa_mcp_api_key_enc_v1 || '').trim();
       const meta = enc ? decryptSecretWithMeta(enc) : { value: '', usedLegacyKey: false };
-      if (meta.usedLegacyKey && meta.value) {
-        try {
-          const db = getServerSupabase();
-          await db.from('system_settings').upsert([
-            { key: 'raffa_mcp_api_key_enc_v1', value: encryptSecret(meta.value), updated_at: new Date().toISOString() }
-          ], { onConflict: 'key' });
-        } catch (_) {}
-      }
-      const savedScopes = Array.isArray(map.raffa_mcp_scopes_v1) && map.raffa_mcp_scopes_v1.length > 0
-        ? map.raffa_mcp_scopes_v1.filter(s => ALL_MCP_SCOPES.includes(s))
-        : [...DEFAULT_MCP_SCOPES];
-
+      // Política estritamente somente-leitura: NUNCA executa upsert/migração de credencial durante leitura MCP!
       identities.push({
         id: 'vault-mcp-key',
         label: 'Cofre AES-256 MCP Key',
@@ -1021,7 +831,7 @@ export function createMcpAndAiHandlers({
         apiKey: meta.value || '',
         enabled: Boolean(map.raffa_mcp_enabled) && Boolean(meta.value),
         source: meta.value ? 'vault' : 'none',
-        scopes: savedScopes,
+        scopes: ['read'],
         stats
       });
     }
@@ -1054,6 +864,24 @@ export function createMcpAndAiHandlers({
     return { clientIp, identity: matched };
   }
 
+  async function fetchAllPaginatedRows(db, table, { orderBy = 'id', ascending = true, pageSize = 1000, maxPages = 50, requestId = null } = {}) {
+    const all = [];
+    for (let page = 0; page < maxPages; page++) {
+      const from = page * pageSize;
+      const to = from + pageSize - 1;
+      let q = db.from(table).select('*').order(orderBy, { ascending });
+      if (orderBy !== 'id') q = q.order('id', { ascending: true });
+      const res = typeof q.range === 'function' ? await q.range(from, to) : await q;
+      if (res.error) {
+        throw new McpDomainError('DATABASE_SOURCE_ERROR', `Falha ao ler ${table}: ${res.error.message}`, { statusCode: 502, retryable: true, requestId });
+      }
+      const chunk = Array.isArray(res.data) ? res.data : [];
+      all.push(...chunk);
+      if (typeof q.range !== 'function' || chunk.length < pageSize) break;
+    }
+    return all;
+  }
+
   async function loadCoreDbData(identity, requestId) {
     if (typeof testDataProvider === 'function') {
       const mock = await testDataProvider({ type: 'core', tenantId: identity.tenantId, requestId });
@@ -1064,17 +892,18 @@ export function createMcpAndAiHandlers({
     }
 
     const db = getServerSupabase();
-    const [clientsRes, entriesRes, freelasRes, tasksRes, settingsMap] = await Promise.all([
-      db.from('clients').select('*').order('name', { ascending: true }),
-      db.from('entries').select('*').order('request_date', { ascending: false }),
-      db.from('freelancers').select('*').order('name', { ascending: true }),
-      db.from('freelancer_tasks').select('*').order('created_at', { ascending: false }),
+    const [clientsData, entriesData, freelasData, tasksData, settingsMap] = await Promise.all([
+      fetchAllPaginatedRows(db, 'clients', { orderBy: 'name', ascending: true, requestId }),
+      fetchAllPaginatedRows(db, 'entries', { orderBy: 'request_date', ascending: false, requestId }),
+      fetchAllPaginatedRows(db, 'freelancers', { orderBy: 'name', ascending: true, requestId }),
+      fetchAllPaginatedRows(db, 'freelancer_tasks', { orderBy: 'created_at', ascending: false, requestId }),
       getServerSettingsMap([
         'raffa_extra_revenues_v1',
         'raffa_financial_expenses_v1',
         'raffa_financial_excluded_subs_v1',
         'raffa_financial_cancelled_subs_v1',
         'raffa_planyway_board_map_v1',
+        'raffa_planyway_imports_v1',
         'raffa_service_categories_v1',
         'raffa_revenue_categories_v1',
         'raffa_expense_categories_v1',
@@ -1092,15 +921,8 @@ export function createMcpAndAiHandlers({
       ])
     ]);
 
-    if (clientsRes.error) {
-      throw new McpDomainError('DATABASE_SOURCE_ERROR', `Falha ao ler clients: ${clientsRes.error.message}`, { statusCode: 502, retryable: true, requestId });
-    }
-    if (entriesRes.error) {
-      throw new McpDomainError('DATABASE_SOURCE_ERROR', `Falha ao ler entries: ${entriesRes.error.message}`, { statusCode: 502, retryable: true, requestId });
-    }
-
     return {
-      clients: (clientsRes.data || []).map(c => ({
+      clients: clientsData.map(c => ({
         id: c.id,
         name: c.name || '',
         email: c.email || '',
@@ -1118,7 +940,7 @@ export function createMcpAndAiHandlers({
         asaasId: c.asaas_id || '',
         version: 1
       })),
-      entries: (entriesRes.data || []).map(e => ({
+      entries: entriesData.map(e => ({
         id: e.id,
         clientId: e.client_id,
         date: String(e.delivery_date || e.request_date || '').slice(0, 10),
@@ -1133,14 +955,14 @@ export function createMcpAndAiHandlers({
         status: e.status || 'Finalizado',
         version: 1
       })),
-      freelancers: (freelasRes.error ? [] : (freelasRes.data || [])).map(f => ({
+      freelancers: freelasData.map(f => ({
         id: f.id,
         name: f.name || '',
         specialty: f.specialty || '',
         hourlyRate: parseFloat(f.hourly_rate) || 0,
         isActive: f.is_active !== false
       })),
-      freelancerTasks: (tasksRes.error ? [] : (tasksRes.data || [])).map(t => ({
+      freelancerTasks: tasksData.map(t => ({
         id: t.id,
         freelancerId: t.freelancer_id,
         clientId: t.client_id,
@@ -1204,7 +1026,7 @@ export function createMcpAndAiHandlers({
       return { configured: false, env, sourceState: 'asaas_not_configured', cacheState: 'miss', syncedAt: null, latencyMs: Date.now() - startedMs, coverageWindow: { startDate, endDate }, customersMap: {}, subscriptions: [], payments: [] };
     }
 
-    const base = env === 'production' ? 'https://api.asaas.com/v3' : 'https://sandbox.asaas.com/v3';
+    const base = env === 'production' ? 'https://api.asaas.com/v3' : 'https://api-sandbox.asaas.com/v3';
     const headers = { access_token: token, Accept: 'application/json', 'User-Agent': BACKEND_USER_AGENT };
 
     const fetchPaginated = async (path, maxItems = 1500) => {
@@ -1314,7 +1136,7 @@ export function createMcpAndAiHandlers({
 
     const { token, env } = await resolveAsaasConfigOnServer();
     if (!token) return null;
-    const base = env === 'production' ? 'https://api.asaas.com/v3' : 'https://sandbox.asaas.com/v3';
+    const base = env === 'production' ? 'https://api.asaas.com/v3' : 'https://api-sandbox.asaas.com/v3';
     const headers = { access_token: token, Accept: 'application/json', 'User-Agent': BACKEND_USER_AGENT };
     const res = await fetchWithTimeout(`${base}/payments/${encodeURIComponent(paymentId)}`, { method: 'GET', headers }, 10000, requestId);
     if (res.status === 404) return null;
@@ -1459,15 +1281,18 @@ export function createMcpAndAiHandlers({
     });
   }
 
-  // ── Executor Central de Tools ────────────────────────────────
+  // ── Executor Central de Tools (ESTRITAMENTE SOMENTE LEITURA PARA TODA IDENTIDADE) ──
   async function executeTool(toolName, rawArgs = {}, { identity, requestId }) {
     const startedMs = Date.now();
-    const toolDef = TOOL_BY_NAME.get(toolName);
-    if (!toolDef) {
-      throw new McpDomainError('TOOL_NOT_FOUND', `Ferramenta desconhecida: "${toolName}".`, { statusCode: 404, requestId });
+    if (!ALLOWED_READ_TOOL_NAMES.has(toolName)) {
+      throw new McpDomainError(
+        'TOOL_NOT_ALLOWED_READ_ONLY',
+        `A ferramenta "${toolName}" não está disponível: este servidor MCP opera exclusivamente em modo somente-leitura para todas as identidades (inclusive admin).`,
+        { statusCode: 403, retryable: false, requestId, details: { mode: MCP_OPERATION_MODE, allowedToolsCount: MCP_TOOLS.length } }
+      );
     }
 
-    assertScope(identity, toolDef.requiredScope, requestId);
+    assertScope(identity, 'read', requestId);
 
     const args = (rawArgs && typeof rawArgs === 'object') ? rawArgs : {};
     const curYm = getCurrentMonthKey();
@@ -1476,19 +1301,19 @@ export function createMcpAndAiHandlers({
       const asaasCfg = testDataProvider
         ? { env: environmentLabel || 'staging', token: 'mock' }
         : await resolveAsaasConfigOnServer().catch(() => ({ env: 'production', token: '' }));
-      const allowedTools = MCP_TOOLS
-        .filter(t => identity.scopes.includes('admin') || identity.scopes.includes(t.requiredScope))
-        .map(t => ({ name: t.name, requiredScope: t.requiredScope, externalEffect: t.externalEffect }));
+      const allowedTools = MCP_TOOLS.map(t => ({ name: t.name, requiredScope: 'read', externalEffect: 'none' }));
       return {
         metric: 'capabilities',
+        mode: MCP_OPERATION_MODE,
+        writesEnabled: false,
         server: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION, protocolVersion: MCP_PROTOCOL_VERSION },
         tenantId: identity.tenantId || TENANT_ID,
-        identity: { id: identity.id, label: identity.label, scopes: identity.scopes },
+        identity: { id: identity.id, label: identity.label, scopes: ['read'], effectiveScopes: ['read'] },
         environment: environmentLabel || asaasCfg.env || 'production',
         dataTopology: {
           canonicalDatabase: testDataProvider ? 'In-Memory Staging Fixture (Synthetic)' : 'Supabase PostgreSQL (public.clients, entries, freelancers, freelancer_tasks, system_settings)',
           financialProvider: `Asaas v3 (${environmentLabel || asaasCfg.env || 'production'})`,
-          tenantResolution: 'Token MCP vinculado diretamente ao tenantId no servidor; zero exposição de credenciais.'
+          tenantResolution: 'Token MCP vinculado diretamente ao tenantId no servidor; política estrita somente-leitura para toda identidade.'
         },
         timezone: DEFAULT_TIMEZONE,
         currency: DEFAULT_CURRENCY,
@@ -1817,7 +1642,18 @@ export function createMcpAndAiHandlers({
       const core = await loadCoreDbData(identity, requestId);
       const manualExpenses = core.expenses
         .filter(e => isExpenseActiveInMonth(e, month))
-        .map(e => ({ id: e.id, description: e.description, category: e.category, recurrence: e.recurrence, expenseDate: e.dueDate || e.expenseDate || null, amount: round2(e.amount), amountCents: toCents(e.amount) }));
+        .map(e => ({
+          id: e.id,
+          description: e.description,
+          category: e.category,
+          recurrence: e.recurrence || 'monthly',
+          startMonth: e.startMonth || (e.date ? String(e.date).slice(0, 7) : null),
+          endMonth: e.endMonth || null,
+          monthsCount: e.monthsCount ? Number(e.monthsCount) : null,
+          expenseDate: e.dueDate || e.expenseDate || e.date || null,
+          amount: round2(e.amount),
+          amountCents: toCents(e.amount)
+        }));
       const freelaMap = new Map(core.freelancers.map(f => [f.id, f]));
       const freelancerCosts = core.freelancerTasks
         .filter(t => t.refDate && t.refDate.startsWith(month))
@@ -1888,9 +1724,16 @@ export function createMcpAndAiHandlers({
       const month = String(args.month || curYm).slice(0, 7);
       const startDate = args.startDate ? String(args.startDate).slice(0, 10) : `${month}-01`;
       const endDate = args.endDate ? String(args.endDate).slice(0, 10) : getLastDayOfMonth(month);
+      const basis = String(args.dateBasis || 'due_date');
+      const fetchStartDate = (basis === 'competence' || basis === 'payment_date')
+        ? `${addMonthsYm(startDate.slice(0, 7), -2)}-01`
+        : startDate;
+      const fetchEndDate = basis === 'competence'
+        ? getLastDayOfMonth(addMonthsYm(endDate.slice(0, 7), 4))
+        : (basis === 'payment_date' ? getLastDayOfMonth(addMonthsYm(endDate.slice(0, 7), 2)) : endDate);
       const [core, asaas] = await Promise.all([
         loadCoreDbData(identity, requestId),
-        fetchAsaasWindow({ identity, startDate, endDate, requestId })
+        fetchAsaasWindow({ identity, startDate: fetchStartDate, endDate: fetchEndDate, requestId })
       ]);
       const res = toolName === 'list_charges'
         ? listChargesService(args, { core, asaas, requestId })
@@ -1987,547 +1830,300 @@ export function createMcpAndAiHandlers({
       return { ...getSystemConfigSummaryService({ settingsMap: core.settingsMap || {}, asaas, identity, requestId }), latencyMs: Date.now() - startedMs };
     }
 
-    if (toolName === 'sync_financial_sources') {
-      const monthsPast = parseOptionalInt(args.monthsPast, 13, { min: 0, max: 14 });
-      const monthsFuture = parseOptionalInt(args.monthsFuture, 12, { min: 0, max: 12 });
-      const startDate = `${addMonthsYm(curYm, -monthsPast)}-01`;
-      const endDate = getLastDayOfMonth(addMonthsYm(curYm, monthsFuture));
-      const snap = await fetchAsaasWindow({ identity, startDate, endDate, force: true, requestId });
+    if (toolName === 'get_financial_sources_status') {
+      const asaasCfg = testDataProvider
+        ? { env: environmentLabel || 'staging', token: 'mock', source: 'staging' }
+        : await resolveAsaasConfigOnServer().catch(() => ({ env: 'production', token: '', source: 'none' }));
+      const core = await loadCoreDbData(identity, requestId).catch(err => ({ _error: err.message }));
+      const now = Date.now();
+      const cachedWindows = [];
+      for (const [k, entry] of asaasWindowCache.entries()) {
+        if (!k.startsWith(`${identity.tenantId}|`)) continue;
+        const [, startDate, endDate, statusOnly] = k.split('|');
+        cachedWindows.push({
+          startDate,
+          endDate,
+          statusOnly: statusOnly || 'all',
+          syncedAt: entry.data?.syncedAt || null,
+          ageMs: Math.max(0, now - entry.at),
+          paymentsCount: (entry.data?.payments || []).length,
+          subscriptionsCount: (entry.data?.subscriptions || []).length
+        });
+      }
       return {
-        metric: 'financial_sync_result',
-        syncJobId: `sync_${Date.now().toString(36)}`,
+        metric: 'financial_sources_status',
+        mode: MCP_OPERATION_MODE,
+        forcedSyncExecuted: false,
         asOf: getNowIsoBrt(),
         requestId,
-        sourceState: snap.sourceState,
-        environment: snap.env,
-        coverageWindow: { startDate, endDate },
-        lastSyncedAt: snap.syncedAt,
         latencyMs: Date.now() - startedMs,
-        counts: {
-          customers: Object.keys(snap.customersMap || {}).length,
-          subscriptions: (snap.subscriptions || []).length,
-          payments: (snap.payments || []).length
+        database: core?._error
+          ? { status: 'error', canonical: false, detail: core._error }
+          : {
+              status: 'connected',
+              canonical: true,
+              engine: testDataProvider ? 'Synthetic Local Fixture' : 'Supabase PostgreSQL',
+              counts: {
+                clients: (core.clients || []).length,
+                entries: (core.entries || []).length,
+                freelancers: (core.freelancers || []).length,
+                freelancerTasks: (core.freelancerTasks || []).length,
+                expenses: (core.expenses || []).length,
+                extraRevenues: (core.extraRevenues || []).length
+              }
+            },
+        asaas: {
+          configured: Boolean(asaasCfg.token),
+          environment: asaasCfg.env || 'production',
+          credentialSource: asaasCfg.source || 'none',
+          cachedWindowsCount: cachedWindows.length
+        },
+        cachedWindows,
+        uiOnlyLocalStorageNotice: [
+          'raffa_asaas_billing_<clientId>_<month> (metadados de cobrança de demonstrativo gerados na UI)',
+          'raffa_invoice_due_<clientId>_<month> (vencimento customizado na tela de Relatórios)',
+          'Histórico de lotes Planyway (a UI grava linhas em public.entries sem tabela de histórico de lote)'
+        ]
+      };
+    }
+
+    if (toolName === 'get_timesheet_entry') {
+      const entryId = String(args.entryId || '').trim();
+      if (!entryId) throw new McpDomainError('INVALID_ARGUMENT', 'Informe "entryId".', { statusCode: 400, requestId });
+
+      let found = null;
+      let client = null;
+      let defaultRate = 150;
+
+      if (typeof testDataProvider === 'function') {
+        const core = await loadCoreDbData(identity, requestId);
+        found = (core.entries || []).find(e => e.id === entryId) || null;
+        if (found) client = (core.clients || []).find(c => c.id === found.clientId) || null;
+        defaultRate = Number(core.settingsMap?.raffa_default_hourly_rate) || 150;
+      } else {
+        const db = getServerSupabase();
+        const { data: eRow, error: eErr } = await db.from('entries').select('*').eq('id', entryId).maybeSingle();
+        if (eErr) throw new McpDomainError('DATABASE_SOURCE_ERROR', `Falha ao ler entry "${entryId}": ${eErr.message}`, { statusCode: 502, retryable: true, requestId });
+        if (eRow) {
+          found = {
+            id: eRow.id,
+            clientId: eRow.client_id,
+            date: String(eRow.delivery_date || eRow.request_date || '').slice(0, 10),
+            requestDate: String(eRow.request_date || '').slice(0, 10),
+            deliveryDate: eRow.delivery_date ? String(eRow.delivery_date).slice(0, 10) : null,
+            description: eRow.description || '',
+            type: eRow.type || 'Digital',
+            requester: eRow.requester || '',
+            hours: parseFloat(eRow.hours) || 0,
+            billable: Boolean(eRow.billable),
+            status: eRow.status || 'Finalizado'
+          };
+          if (found.clientId) {
+            const { data: cRow, error: cErr } = await db.from('clients').select('*').eq('id', found.clientId).maybeSingle();
+            if (cErr) throw new McpDomainError('DATABASE_SOURCE_ERROR', `Falha ao ler cliente "${found.clientId}": ${cErr.message}`, { statusCode: 502, retryable: true, requestId });
+            if (cRow) client = { id: cRow.id, name: cRow.name || '', hourlyRate: parseFloat(cRow.hourly_rate) || 150 };
+          }
+          const sMap = await getServerSettingsMap(['raffa_default_hourly_rate']).catch(() => ({}));
+          defaultRate = Number(sMap.raffa_default_hourly_rate) || 150;
+        }
+      }
+
+      if (!found) throw new McpDomainError('NOT_FOUND', `Apontamento "${entryId}" não encontrado.`, { statusCode: 404, requestId });
+      const hourlyRate = client ? client.hourlyRate : defaultRate;
+      const estimatedValue = found.billable ? round2(found.hours * hourlyRate) : 0;
+      return {
+        metric: 'timesheet_entry_detail',
+        sourceKind: 'persisted_record',
+        timezone: DEFAULT_TIMEZONE,
+        currency: DEFAULT_CURRENCY,
+        asOf: getNowIsoBrt(),
+        requestId,
+        latencyMs: Date.now() - startedMs,
+        entry: {
+          entryId: found.id,
+          clientId: found.clientId,
+          clientName: client?.name || null,
+          date: found.date,
+          requestDate: found.requestDate || found.date,
+          deliveryDate: found.deliveryDate || null,
+          description: found.description,
+          category: found.type,
+          requester: found.requester || null,
+          hours: Number(found.hours.toFixed(4)),
+          unit: 'hours',
+          billable: Boolean(found.billable),
+          hourlyRate: round2(hourlyRate),
+          estimatedValue,
+          estimatedValueCents: toCents(estimatedValue),
+          status: found.status || 'Finalizado'
         }
       };
     }
 
-    // ── Planyway (Análise + Confirmação com Política Parcial + Consulta) ──
+    if (toolName === 'get_freelancer_task') {
+      const taskId = String(args.taskId || '').trim();
+      if (!taskId) throw new McpDomainError('INVALID_ARGUMENT', 'Informe "taskId".', { statusCode: 400, requestId });
+
+      let found = null;
+      let fr = null;
+      let cl = null;
+
+      if (typeof testDataProvider === 'function') {
+        const core = await loadCoreDbData(identity, requestId);
+        found = (core.freelancerTasks || []).find(t => t.id === taskId) || null;
+        if (found) {
+          fr = (core.freelancers || []).find(f => f.id === found.freelancerId) || null;
+          cl = (core.clients || []).find(c => c.id === found.clientId) || null;
+        }
+      } else {
+        const db = getServerSupabase();
+        const { data: tRow, error: tErr } = await db.from('freelancer_tasks').select('*').eq('id', taskId).maybeSingle();
+        if (tErr) throw new McpDomainError('DATABASE_SOURCE_ERROR', `Falha ao ler freelancer_task "${taskId}": ${tErr.message}`, { statusCode: 502, retryable: true, requestId });
+        if (tRow) {
+          found = {
+            id: tRow.id,
+            freelancerId: tRow.freelancer_id,
+            clientId: tRow.client_id,
+            title: tRow.title || '',
+            category: tRow.category || 'Digital',
+            hours: parseFloat(tRow.hours) || 0,
+            status: tRow.status || 'pending',
+            requestDate: tRow.request_date ? String(tRow.request_date).slice(0, 10) : '',
+            expectedDueDate: tRow.expected_due_date ? String(tRow.expected_due_date).slice(0, 10) : '',
+            actualDeliveryDate: tRow.actual_delivery_date ? String(tRow.actual_delivery_date).slice(0, 10) : '',
+            paymentDate: tRow.payment_date ? String(tRow.payment_date).slice(0, 10) : null,
+            paymentId: tRow.payment_id || null,
+            paymentReceiptUrl: tRow.payment_receipt_url || null,
+            paymentValue: tRow.payment_value !== undefined && tRow.payment_value !== null ? parseFloat(tRow.payment_value) : null
+          };
+          if (found.freelancerId) {
+            const { data: fRow, error: fErr } = await db.from('freelancers').select('*').eq('id', found.freelancerId).maybeSingle();
+            if (fErr) throw new McpDomainError('DATABASE_SOURCE_ERROR', `Falha ao ler freelancer "${found.freelancerId}": ${fErr.message}`, { statusCode: 502, retryable: true, requestId });
+            if (fRow) fr = { id: fRow.id, name: fRow.name || '', hourlyRate: parseFloat(fRow.hourly_rate) || 0 };
+          }
+          if (found.clientId) {
+            const { data: cRow, error: cErr } = await db.from('clients').select('*').eq('id', found.clientId).maybeSingle();
+            if (cErr) throw new McpDomainError('DATABASE_SOURCE_ERROR', `Falha ao ler cliente "${found.clientId}": ${cErr.message}`, { statusCode: 502, retryable: true, requestId });
+            if (cRow) cl = { id: cRow.id, name: cRow.name || '' };
+          }
+        }
+      }
+
+      if (!found) throw new McpDomainError('NOT_FOUND', `Demanda de prestador "${taskId}" não encontrada.`, { statusCode: 404, requestId });
+      const rate = fr?.hourlyRate || 0;
+      const amount = found.paymentValue !== null ? found.paymentValue : round2(found.hours * rate);
+      return {
+        metric: 'freelancer_task_detail',
+        sourceKind: 'persisted_record',
+        timezone: DEFAULT_TIMEZONE,
+        currency: DEFAULT_CURRENCY,
+        asOf: getNowIsoBrt(),
+        requestId,
+        latencyMs: Date.now() - startedMs,
+        task: {
+          taskId: found.id,
+          freelancerId: found.freelancerId,
+          freelancerName: fr?.name || null,
+          clientId: found.clientId || null,
+          clientName: cl?.name || null,
+          title: found.title,
+          category: found.category,
+          hours: Number(found.hours.toFixed(4)),
+          unit: 'hours',
+          hourlyRate: round2(rate),
+          amount: round2(amount),
+          amountCents: toCents(amount),
+          status: found.status,
+          requestDate: found.requestDate || null,
+          expectedDueDate: found.expectedDueDate || null,
+          actualDeliveryDate: found.actualDeliveryDate || null,
+          paymentDate: found.paymentDate || null,
+          paymentId: found.paymentId || null,
+          paymentReceiptRef: found.paymentReceiptUrl || null
+        }
+      };
+    }
+
+    // ── Planyway: Análise Pura de CSV (sem prévia nem confirmação) & Consulta de Histórico ──
     if (toolName === 'analyze_planyway_csv') {
       const core = await loadCoreDbData(identity, requestId);
       const analysis = analyzePlanywayCsvService(args, { core, boardMap: core.boardMap || {}, requestId });
-      const previewId = `prv_plany_${crypto.randomBytes(6).toString('hex')}`;
-      previewStore.set(previewId, {
-        id: previewId,
-        action: 'planyway_import',
-        identityId: identity.id,
-        tenantId: identity.tenantId,
-        expiresAt: Date.now() + 15 * 60 * 1000,
-        rows: analysis._allValidRows,
-        readyToConfirm: analysis.readyToConfirm,
-        allowPartial: analysis.partialImportPolicy.allowPartial,
-        invalidCount: analysis.summary.invalidRowsCount,
-        mappingsHash: analysis.mappingsHash,
-        previewVersion: analysis.previewVersion
-      });
       const { _allValidRows, ...publicAnalysis } = analysis;
-      return { previewId, ...publicAnalysis, latencyMs: Date.now() - startedMs };
-    }
-
-    if (toolName === 'commit_planyway_import') {
-      const previewId = String(args.previewId || '').trim();
-      const idempKey = String(args.idempotencyKey || '').trim();
-      const preview = previewStore.get(previewId);
-      if (!preview || preview.action !== 'planyway_import' || preview.tenantId !== identity.tenantId || preview.expiresAt < Date.now()) {
-        throw new McpDomainError('PREVIEW_EXPIRED', 'Prévia de importação inválida, de outra empresa ou expirada.', { statusCode: 409, requestId });
-      }
-      if (args.mappingsHash && args.mappingsHash !== preview.mappingsHash) {
-        throw new McpDomainError('PREVIEW_MISMATCH', 'Os mapeamentos mudaram após a prévia. Gere uma nova análise com analyze_planyway_csv.', { statusCode: 409, requestId });
-      }
-      if (!preview.readyToConfirm) {
-        throw new McpDomainError('PREVIEW_NOT_READY', 'A prévia possui linhas inválidas ou quadros sem mapeamento e não está pronta para confirmação.', { statusCode: 400, requestId });
-      }
-      let rowsToInsert = preview.rows;
-      if (preview.allowPartial && preview.invalidCount > 0) {
-        if (!Array.isArray(args.approvedValidLineNumbers) || args.approvedValidLineNumbers.length === 0) {
-          throw new McpDomainError('PARTIAL_SELECTION_REQUIRED', 'Importação parcial exige informar "approvedValidLineNumbers" com os números das linhas válidas aprovadas.', { statusCode: 400, requestId });
-        }
-        const approvedSet = new Set(args.approvedValidLineNumbers.map(Number));
-        rowsToInsert = preview.rows.filter(r => approvedSet.has(r.lineNumber));
-        if (rowsToInsert.length === 0) {
-          throw new McpDomainError('PARTIAL_SELECTION_EMPTY', 'Nenhuma das linhas aprovadas corresponde a uma linha válida da prévia.', { statusCode: 400, requestId });
-        }
-      }
-
-      return runIdempotent({
-        tenantId: identity.tenantId,
-        scopeKey: 'planyway_import',
-        idempotencyKey: idempKey,
-        fn: async () => {
-          const importId = `imp_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
-          const insertedIds = [];
-          if (testDataProvider) {
-            const core = await loadCoreDbData(identity, requestId);
-            rowsToInsert.forEach((r, idx) => {
-              const id = `ent_${importId}_${idx + 1}`;
-              core.entries.push({ id, clientId: r.clientId, date: r.date, description: r.description, demand: r.description, type: 'Digital', requester: r.requester, hours: r.hours, billable: false, status: 'Finalizado', version: 1 });
-              insertedIds.push(id);
-            });
-          } else {
-            const db = getServerSupabase();
-            const toInsert = rowsToInsert.map(r => ({
-              client_id: r.clientId, request_date: r.date, delivery_date: r.date, description: r.description, type: 'Digital', requester: r.requester || 'Planyway', hours: r.hours, billable: false, status: 'Finalizado'
-            }));
-            const { data, error } = await db.from('entries').insert(toInsert).select('id');
-            if (error) throw new McpDomainError('DATABASE_WRITE_ERROR', `Erro ao gravar lançamentos: ${error.message}`, { statusCode: 502, retryable: true, requestId });
-            (data || []).forEach(r => insertedIds.push(r.id));
-          }
-          const result = {
-            metric: 'planyway_import_committed',
-            importId,
-            asOf: getNowIsoBrt(),
-            requestId,
-            previewId,
-            idempotencyKey: idempKey,
-            insertedCount: insertedIds.length,
-            insertedEntryIds: insertedIds,
-            totalHoursInserted: Number(rowsToInsert.reduce((s, r) => s + r.hours, 0).toFixed(4)),
-            unit: 'hours'
-          };
-          importResultStore.set(`${identity.tenantId}:${importId}`, result);
-          pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: 'commit_planyway_import', requestId, idempotencyKey: idempKey, externalRefId: importId });
-          return result;
-        }
-      });
+      return {
+        ...publicAnalysis,
+        readOnlyCalculation: true,
+        commitSupported: false,
+        sourceKind: 'pure_csv_analysis',
+        note: 'Cálculo puro somente-leitura das linhas, duplicidades e erros. Nenhuma prévia foi armazenada e nenhuma importação pode ser confirmada via MCP.',
+        latencyMs: Date.now() - startedMs
+      };
     }
 
     if (toolName === 'get_planyway_import_result') {
-      const rec = importResultStore.get(`${identity.tenantId}:${args.importId}`);
-      if (!rec) throw new McpDomainError('NOT_FOUND', `Importação "${args.importId}" não encontrada.`, { statusCode: 404, requestId });
-      return { ...rec, requestId };
-    }
-
-    // ── Item 6: Clientes, Lançamentos e Demandas (com concorrência otimista) ──
-    if (toolName === 'upsert_client') {
-      const idempKey = String(args.idempotencyKey || '').trim();
-      return runIdempotent({
-        tenantId: identity.tenantId,
-        scopeKey: 'upsert_client',
-        idempotencyKey: idempKey,
-        fn: async () => {
-          const core = await loadCoreDbData(identity, requestId);
-          if (!args.clientId) {
-            if (!args.name) throw new McpDomainError('INVALID_ARGUMENT', 'Informe "name" para criar o cliente.', { statusCode: 400, requestId });
-            const newClient = {
-              id: `cli_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-              name: String(args.name).trim(),
-              cnpj: String(args.cnpj || '').trim(),
-              email: String(args.email || '').trim(),
-              phone: String(args.phone || '').trim(),
-              contractType: args.contractType || 'hybrid',
-              fixedFee: round2(args.fixedFee || 0),
-              hourlyRate: round2(args.hourlyRate || 150),
-              isActive: args.isActive !== false,
-              asaasId: args.asaasId || '',
-              version: 1,
-              contractHistory: [{ effectiveFrom: args.effectiveFrom || getTodayIsoBrt(), contractType: args.contractType || 'hybrid', fixedFee: round2(args.fixedFee || 0), hourlyRate: round2(args.hourlyRate || 150), recordedAt: getNowIsoBrt() }]
-            };
-            if (testDataProvider) {
-              core.clients.push(newClient);
-            } else {
-              const db = getServerSupabase();
-              const { data, error } = await db.from('clients').insert([{ name: newClient.name, cnpj: newClient.cnpj || null, email: newClient.email || null, phone: newClient.phone || null, contract_type: newClient.contractType, fixed_fee: newClient.fixedFee, hourly_rate: newClient.hourlyRate, is_active: newClient.isActive }]).select();
-              if (error) throw new McpDomainError('DATABASE_WRITE_ERROR', error.message, { statusCode: 502, retryable: true, requestId });
-              if (data?.[0]?.id) newClient.id = data[0].id;
-            }
-            pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: 'upsert_client:create', requestId, idempotencyKey: idempKey, externalRefId: newClient.id });
-            return { metric: 'client_upserted', operation: 'create', asOf: getNowIsoBrt(), requestId, client: newClient };
-          }
-
-          const existing = core.clients.find(c => c.id === args.clientId);
-          if (!existing) throw new McpDomainError('NOT_FOUND', `Cliente "${args.clientId}" não encontrado.`, { statusCode: 404, requestId });
-          if (args.expectedVersion !== undefined && Number(args.expectedVersion) !== (existing.version || 1)) {
-            throw new McpDomainError('VERSION_CONFLICT', `Edição concorrente detectada: expectedVersion=${args.expectedVersion}, mas a versão atual é ${existing.version || 1}.`, { statusCode: 409, retryable: false, requestId });
-          }
-
-          const prevHistory = Array.isArray(existing.contractHistory) ? existing.contractHistory : [];
-          const nextContractType = args.contractType || existing.contractType;
-          const nextFixed = args.fixedFee !== undefined ? round2(args.fixedFee) : existing.fixedFee;
-          const nextHourly = args.hourlyRate !== undefined ? round2(args.hourlyRate) : existing.hourlyRate;
-          if (args.contractType !== undefined || args.fixedFee !== undefined || args.hourlyRate !== undefined) {
-            prevHistory.push({ effectiveFrom: args.effectiveFrom || getTodayIsoBrt(), contractType: nextContractType, fixedFee: nextFixed, hourlyRate: nextHourly, recordedAt: getNowIsoBrt() });
-          }
-
-          Object.assign(existing, {
-            name: args.name !== undefined ? String(args.name).trim() : existing.name,
-            cnpj: args.cnpj !== undefined ? String(args.cnpj).trim() : existing.cnpj,
-            email: args.email !== undefined ? String(args.email).trim() : existing.email,
-            phone: args.phone !== undefined ? String(args.phone).trim() : existing.phone,
-            contractType: nextContractType,
-            fixedFee: nextFixed,
-            hourlyRate: nextHourly,
-            isActive: args.isActive !== undefined ? Boolean(args.isActive) : existing.isActive,
-            asaasId: args.asaasId !== undefined ? String(args.asaasId).trim() : existing.asaasId,
-            version: (existing.version || 1) + 1,
-            contractHistory: prevHistory
-          });
-
-          if (!testDataProvider) {
-            const db = getServerSupabase();
-            const { error } = await db.from('clients').update({ name: existing.name, cnpj: existing.cnpj || null, email: existing.email || null, phone: existing.phone || null, contract_type: existing.contractType, fixed_fee: existing.fixedFee, hourly_rate: existing.hourlyRate, is_active: existing.isActive }).eq('id', existing.id);
-            if (error) throw new McpDomainError('DATABASE_WRITE_ERROR', error.message, { statusCode: 502, retryable: true, requestId });
-          }
-
-          pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: 'upsert_client:update', requestId, idempotencyKey: idempKey, externalRefId: existing.id });
-          return { metric: 'client_upserted', operation: 'update', asOf: getNowIsoBrt(), requestId, client: existing };
-        }
-      });
-    }
-
-    if (toolName === 'manage_timesheet_entries') {
+      const importId = String(args.importId || '').trim();
+      if (!importId) throw new McpDomainError('INVALID_ARGUMENT', 'Informe "importId".', { statusCode: 400, requestId });
       const core = await loadCoreDbData(identity, requestId);
-      if (args.action === 'batch_preview') {
-        const ids = Array.isArray(args.entryIds) ? args.entryIds : [];
-        const targets = core.entries.filter(e => ids.includes(e.id));
-        const previewId = `prv_ts_${crypto.randomBytes(6).toString('hex')}`;
-        previewStore.set(previewId, { id: previewId, action: 'timesheet_batch', tenantId: identity.tenantId, expiresAt: Date.now() + 15 * 60 * 1000, entryIds: targets.map(t => t.id), patch: args.patch || {} });
-        return { metric: 'timesheet_batch_preview', action: 'batch_preview', dryRun: true, previewId, affectedCount: targets.length, affectedEntryIds: targets.map(t => t.id), patch: args.patch || {}, asOf: getNowIsoBrt(), requestId };
-      }
-      if (args.action === 'batch_commit') {
-        const preview = previewStore.get(args.previewId);
-        if (!preview || preview.action !== 'timesheet_batch' || preview.tenantId !== identity.tenantId || preview.expiresAt < Date.now()) {
-          throw new McpDomainError('PREVIEW_EXPIRED', 'Prévia de lote inválida ou expirada.', { statusCode: 409, requestId });
+      const persistedList = Array.isArray(core.planywayImports)
+        ? core.planywayImports
+        : (Array.isArray(core.settingsMap?.raffa_planyway_imports_v1) ? core.settingsMap.raffa_planyway_imports_v1 : null);
+
+      if (persistedList) {
+        const match = persistedList.find(r => r.importId === importId || r.id === importId);
+        if (match) {
+          return {
+            metric: 'planyway_import_result',
+            sourceKind: 'persisted_record',
+            available: true,
+            asOf: getNowIsoBrt(),
+            requestId,
+            ...match,
+            importId: match.importId || match.id
+          };
         }
-        return runIdempotent({
-          tenantId: identity.tenantId,
-          scopeKey: 'ts_batch',
-          idempotencyKey: args.idempotencyKey || preview.id,
-          fn: async () => {
-            const updatedIds = [];
-            core.entries.forEach(e => {
-              if (!preview.entryIds.includes(e.id)) return;
-              if (preview.patch.billable !== undefined) e.billable = Boolean(preview.patch.billable);
-              if (preview.patch.category !== undefined) e.type = String(preview.patch.category);
-              if (preview.patch.hours !== undefined) e.hours = Number(preview.patch.hours);
-              e.version = (e.version || 1) + 1;
-              updatedIds.push(e.id);
-            });
-            pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: 'manage_timesheet_entries:batch_commit', requestId, idempotencyKey: args.idempotencyKey || preview.id, details: { updatedIds } });
-            return { metric: 'timesheet_batch_committed', action: 'batch_commit', updatedCount: updatedIds.length, updatedEntryIds: updatedIds, asOf: getNowIsoBrt(), requestId };
-          }
-        });
+        throw new McpDomainError('NOT_FOUND', `Importação "${importId}" não encontrada nos registros persistidos.`, { statusCode: 404, requestId });
       }
-      if (args.action === 'create') {
-        return runIdempotent({
-          tenantId: identity.tenantId,
-          scopeKey: 'ts_create',
-          idempotencyKey: args.idempotencyKey || createRequestId(),
-          fn: async () => {
-            const entry = {
-              id: `ent_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-              clientId: args.clientId,
-              date: String(args.date || getTodayIsoBrt()).slice(0, 10),
-              description: String(args.description || '').trim(),
-              demand: String(args.description || '').trim(),
-              type: String(args.category || 'Digital'),
-              hours: Number(args.hours || 0),
-              billable: Boolean(args.billable),
-              status: 'Finalizado',
-              version: 1
-            };
-            if (testDataProvider) core.entries.push(entry);
-            pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: 'manage_timesheet_entries:create', requestId, idempotencyKey: args.idempotencyKey || null, externalRefId: entry.id });
-            return { metric: 'timesheet_entry_created', action: 'create', entry, asOf: getNowIsoBrt(), requestId };
-          }
-        });
-      }
-      if (args.action === 'update') {
-        const target = core.entries.find(e => e.id === args.entryId);
-        if (!target) throw new McpDomainError('NOT_FOUND', `Lançamento "${args.entryId}" não encontrado.`, { statusCode: 404, requestId });
-        if (args.expectedVersion !== undefined && Number(args.expectedVersion) !== (target.version || 1)) {
-          throw new McpDomainError('VERSION_CONFLICT', `Versão obsoleta: expectedVersion=${args.expectedVersion}, atual=${target.version || 1}.`, { statusCode: 409, requestId });
-        }
-        if (args.description !== undefined) { target.description = String(args.description); target.demand = target.description; }
-        if (args.hours !== undefined) target.hours = Number(args.hours);
-        if (args.billable !== undefined) target.billable = Boolean(args.billable);
-        if (args.category !== undefined) target.type = String(args.category);
-        target.version = (target.version || 1) + 1;
-        pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: 'manage_timesheet_entries:update', requestId, externalRefId: target.id });
-        return { metric: 'timesheet_entry_updated', action: 'update', entry: target, asOf: getNowIsoBrt(), requestId };
-      }
+
+      // Em produção atual, a UI grava linhas em public.entries sem persistir histórico de lotes Planyway.
+      return {
+        metric: 'planyway_import_result',
+        importId,
+        sourceKind: 'history_unavailable',
+        available: false,
+        asOf: getNowIsoBrt(),
+        requestId,
+        reason: 'O backend canônico não possui tabela/histórico persistido de lotes de importação Planyway (a UI grava apenas os apontamentos individuais em public.entries). Consulte os apontamentos reais via get_timesheet_report ou get_timesheet_entry.'
+      };
     }
 
-    if (toolName === 'manage_freelancer_task') {
-      const core = await loadCoreDbData(identity, requestId);
-      if (args.action === 'create') {
-        return runIdempotent({
-          tenantId: identity.tenantId,
-          scopeKey: 'task_create',
-          idempotencyKey: args.idempotencyKey || createRequestId(),
-          fn: async () => {
-            const task = {
-              id: `ft_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
-              freelancerId: args.freelancerId,
-              clientId: args.clientId || null,
-              title: String(args.title || '').trim(),
-              category: String(args.category || 'Digital'),
-              hours: Number(args.hours || 0),
-              status: args.status || 'pending',
-              requestDate: getTodayIsoBrt(),
-              refDate: getTodayIsoBrt(),
-              paymentDate: null,
-              paymentValue: null,
-              version: 1
-            };
-            if (testDataProvider) core.freelancerTasks.push(task);
-            pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: 'manage_freelancer_task:create', requestId, externalRefId: task.id });
-            return { metric: 'freelancer_task_created', action: 'create', task, asOf: getNowIsoBrt(), requestId };
-          }
-        });
-      }
-      const target = core.freelancerTasks.find(t => t.id === args.taskId);
-      if (!target) throw new McpDomainError('NOT_FOUND', `Demanda "${args.taskId}" não encontrada.`, { statusCode: 404, requestId });
-      if (args.expectedVersion !== undefined && Number(args.expectedVersion) !== (target.version || 1)) {
-        throw new McpDomainError('VERSION_CONFLICT', `Versão obsoleta: expectedVersion=${args.expectedVersion}, atual=${target.version || 1}.`, { statusCode: 409, requestId });
-      }
-      if (args.status && args.status !== target.status) {
-        const allowed = VALID_TASK_TRANSITIONS[target.status] || [];
-        if (!allowed.includes(args.status)) {
-          throw new McpDomainError(
-            'INVALID_STATE_TRANSITION',
-            `Transição de status inválida: "${target.status}" -> "${args.status}". Permitidas: [${allowed.join(', ') || 'nenhuma'}].`,
-            { statusCode: 400, requestId, details: { currentStatus: target.status, requestedStatus: args.status, allowedTransitions: allowed } }
-          );
-        }
-        target.status = args.status;
-        if (args.status === 'delivered') target.actualDeliveryDate = getTodayIsoBrt();
-      }
-      if (args.title !== undefined) target.title = String(args.title);
-      if (args.hours !== undefined) target.hours = Number(args.hours);
-      target.version = (target.version || 1) + 1;
-      pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: 'manage_freelancer_task:update', requestId, externalRefId: target.id });
-      return { metric: 'freelancer_task_updated', action: 'update', task: target, asOf: getNowIsoBrt(), requestId };
-    }
-
-    // ── Item 7: Demonstrativo PDF + Emissão Asaas + E-mail ───────
+    // ── Cálculos Somente-Leitura: Demonstrativo & Fechamento (sem prévia nem commit) ──
     if (toolName === 'preview_invoice_statement') {
       const month = String(args.month || curYm).slice(0, 7);
       const [core, asaas] = await Promise.all([
         loadCoreDbData(identity, requestId),
         fetchAsaasWindow({ identity, startDate: `${month}-01`, endDate: getLastDayOfMonth(month), requestId })
       ]);
-      const preview = previewInvoiceStatementService(args, { core, asaas, settingsMap: core.settingsMap || {}, requestId });
-      const pdfContent = `%PDF-1.4\n% Demonstrativo ${preview.client.name} (${month})\n% Vencimento: ${preview.dueDate}\n% Total Cobranca: R$ ${preview.financialComposition.asaasChargeAmount.toFixed(2)}\n% Atividades: ${preview.activities.billableEntriesCount} (${preview.activities.billableHours}h)\n%%EOF`;
-      const pdfArtifact = createArtifact({
-        tenantId: identity.tenantId,
-        filename: `Demonstrativo_${normalizeText(preview.client.name).replace(/\s+/g, '_')}_${month}.pdf`,
-        contentType: 'application/pdf',
-        content: pdfContent
-      });
-      const previewId = `prv_inv_${crypto.randomBytes(6).toString('hex')}`;
-      previewStore.set(previewId, {
-        id: previewId,
-        action: 'invoice_billing',
-        identityId: identity.id,
-        tenantId: identity.tenantId,
-        expiresAt: Date.now() + 15 * 60 * 1000,
-        amountCents: preview.financialComposition.asaasChargeAmountCents,
-        pdfArtifact,
-        payload: preview
-      });
-      return { previewId, pdfArtifact, ...preview, latencyMs: Date.now() - startedMs };
+      const calc = previewInvoiceStatementService(args, { core, asaas, settingsMap: core.settingsMap || {}, requestId });
+      return {
+        ...calc,
+        readOnlyCalculation: true,
+        commitSupported: false,
+        sourceKind: 'reconstructed_calculation',
+        persistenceNote: 'Cálculo reconstruído sob demanda a partir de clients, entries, extraRevenues e system_settings. Metadados de emissão salvos apenas no localStorage da UI (raffa_asaas_billing_*) não residem no servidor.',
+        latencyMs: Date.now() - startedMs
+      };
     }
 
-    if (toolName === 'commit_invoice_billing') {
-      const preview = previewStore.get(args.previewId);
-      if (!preview || preview.action !== 'invoice_billing' || preview.tenantId !== identity.tenantId || preview.expiresAt < Date.now()) {
-        throw new McpDomainError('PREVIEW_EXPIRED', 'Prévia de cobrança inválida, de outra empresa ou expirada.', { statusCode: 409, requestId });
-      }
-      if (preview.amountCents !== Number(args.confirmAmountCents)) {
-        throw new McpDomainError('AMOUNT_MISMATCH', `Valor confirmado (${args.confirmAmountCents}) diverge da prévia (${preview.amountCents}).`, { statusCode: 409, requestId });
-      }
-      if (preview.amountCents <= 0) {
-        throw new McpDomainError('ZERO_AMOUNT', 'Não é possível emitir cobrança com valor zero.', { statusCode: 400, requestId });
-      }
-
-      return runIdempotent({
-        tenantId: identity.tenantId,
-        scopeKey: 'invoice_billing',
-        idempotencyKey: args.idempotencyKey,
-        fn: async () => {
-          let providerRes;
-          if (typeof testExternalProvider === 'function') {
-            providerRes = await testExternalProvider({
-              type: 'asaas_create_charge',
-              tenantId: identity.tenantId,
-              idempotencyKey: args.idempotencyKey,
-              client: preview.payload.client,
-              amountCents: preview.amountCents,
-              dueDate: preview.payload.dueDate,
-              description: preview.payload.predictedExternalEffects.asaasBilling.description
-            });
-          } else {
-            providerRes = {
-              providerChargeId: `pay_sim_${crypto.randomBytes(5).toString('hex')}`,
-              providerStatus: 'PENDING',
-              nfseStatus: preview.payload.predictedExternalEffects.nfseScheduling.willScheduleNfse ? 'SCHEDULED' : 'NOT_APPLICABLE',
-              reconciledAfterLostResponse: false
-            };
-          }
-          const result = {
-            metric: 'invoice_billing_committed',
-            asOf: getNowIsoBrt(),
-            requestId,
-            previewId: preview.id,
-            idempotencyKey: args.idempotencyKey,
-            clientId: preview.payload.client.clientId,
-            clientName: preview.payload.client.name,
-            amount: fromCents(preview.amountCents),
-            amountCents: preview.amountCents,
-            dueDate: preview.payload.dueDate,
-            providerChargeId: providerRes.providerChargeId,
-            providerStatus: providerRes.providerStatus,
-            nfseStatus: providerRes.nfseStatus,
-            reconciledAfterLostResponse: Boolean(providerRes.reconciledAfterLostResponse)
-          };
-          pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: 'commit_invoice_billing', requestId, idempotencyKey: args.idempotencyKey, externalRefId: result.providerChargeId });
-          return result;
-        }
-      });
-    }
-
-    if (toolName === 'commit_invoice_email') {
-      const preview = previewStore.get(args.previewId);
-      if (!preview || preview.action !== 'invoice_billing' || preview.tenantId !== identity.tenantId || preview.expiresAt < Date.now()) {
-        throw new McpDomainError('PREVIEW_EXPIRED', 'Prévia de demonstrativo inválida ou expirada.', { statusCode: 409, requestId });
-      }
-      const expectedEmail = String(preview.payload.predictedExternalEffects.emailDelivery.recipientEmail || '').toLowerCase();
-      if (expectedEmail && String(args.confirmRecipientEmail || '').trim().toLowerCase() !== expectedEmail) {
-        throw new McpDomainError('RECIPIENT_MISMATCH', `Destinatário confirmado diverge do previsto na prévia (${expectedEmail}).`, { statusCode: 409, requestId });
-      }
-
-      return runIdempotent({
-        tenantId: identity.tenantId,
-        scopeKey: 'invoice_email',
-        idempotencyKey: args.idempotencyKey,
-        fn: async () => {
-          const ext = typeof testExternalProvider === 'function'
-            ? await testExternalProvider({ type: 'send_email', tenantId: identity.tenantId, idempotencyKey: args.idempotencyKey, to: args.confirmRecipientEmail, subject: preview.payload.predictedExternalEffects.emailDelivery.subject })
-            : { messageId: `msg_${crypto.randomBytes(6).toString('hex')}`, deliveryStatus: 'SENT_TO_COLLECTOR' };
-          const result = {
-            metric: 'invoice_email_sent',
-            asOf: getNowIsoBrt(),
-            requestId,
-            previewId: preview.id,
-            chargeId: args.chargeId || null,
-            recipientEmail: args.confirmRecipientEmail,
-            messageId: ext.messageId,
-            deliveryStatus: ext.deliveryStatus
-          };
-          pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: 'commit_invoice_email', requestId, idempotencyKey: args.idempotencyKey, externalRefId: ext.messageId });
-          return result;
-        }
-      });
-    }
-
-    // ── Item 8: Prestador Fechamento + PDF/CSV + Pagamento Admin + Mensagem ──
     if (toolName === 'preview_freelancer_closing') {
       const core = await loadCoreDbData(identity, requestId);
-      const preview = previewFreelancerClosingService(args, { core, requestId });
-      const csvRows = ['taskId,title,client,category,hours,amountBRL', ...preview.tasksIncluded.map(t => `${t.taskId},"${t.title}","${t.clientName || ''}",${t.category},${t.hours},${t.amount.toFixed(2)}`)];
-      const csvArtifact = createArtifact({
-        tenantId: identity.tenantId,
-        filename: `Fechamento_${normalizeText(preview.freelancer.name).replace(/\s+/g, '_')}.csv`,
-        contentType: 'text/csv; charset=utf-8',
-        content: csvRows.join('\n')
-      });
-      const pdfArtifact = createArtifact({
-        tenantId: identity.tenantId,
-        filename: `Fechamento_${normalizeText(preview.freelancer.name).replace(/\s+/g, '_')}.pdf`,
-        contentType: 'application/pdf',
-        content: `%PDF-1.4\n% Fechamento ${preview.freelancer.name}\n% Horas: ${preview.summary.totalHours}h | Total: R$ ${preview.summary.totalAmount.toFixed(2)}\n%%EOF`
-      });
-      const previewId = `prv_freela_${crypto.randomBytes(6).toString('hex')}`;
-      previewStore.set(previewId, {
-        id: previewId,
-        action: 'freelancer_closing',
-        identityId: identity.id,
-        tenantId: identity.tenantId,
-        expiresAt: Date.now() + 15 * 60 * 1000,
-        payload: preview
-      });
-      return { previewId, artifacts: { pdf: pdfArtifact, csv: csvArtifact }, ...preview, latencyMs: Date.now() - startedMs };
-    }
-
-    if (toolName === 'commit_freelancer_payment_record') {
-      const preview = previewStore.get(args.previewId);
-      if (!preview || preview.action !== 'freelancer_closing' || preview.tenantId !== identity.tenantId || preview.expiresAt < Date.now()) {
-        throw new McpDomainError('PREVIEW_EXPIRED', 'Prévia de fechamento inválida ou expirada.', { statusCode: 409, requestId });
-      }
-      return runIdempotent({
-        tenantId: identity.tenantId,
-        scopeKey: 'freela_pay_record',
-        idempotencyKey: args.idempotencyKey,
-        fn: async () => {
-          const core = await loadCoreDbData(identity, requestId);
-          const taskIds = preview.payload.tasksIncluded.map(t => t.taskId);
-          const payDate = args.paymentDate || getTodayIsoBrt();
-          let paidCents = 0;
-          const paidIds = [];
-          core.freelancerTasks.forEach(t => {
-            if (!taskIds.includes(t.id) || t.status === 'paid') return;
-            t.status = 'paid';
-            t.paymentDate = payDate;
-            t.paymentReceiptUrl = args.receiptRef || null;
-            t.version = (t.version || 1) + 1;
-            const match = preview.payload.tasksIncluded.find(x => x.taskId === t.id);
-            paidCents += match ? match.amountCents : 0;
-            paidIds.push(t.id);
-          });
-          const result = {
-            metric: 'freelancer_payment_recorded',
-            bankTransferExecuted: false,
-            asOf: getNowIsoBrt(),
-            requestId,
-            previewId: preview.id,
-            paidTasksCount: paidIds.length,
-            paidTaskIds: paidIds,
-            paidAmount: fromCents(paidCents),
-            paidAmountCents: paidCents,
-            paymentDate: payDate,
-            receiptRef: args.receiptRef || null
-          };
-          pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: 'commit_freelancer_payment_record', requestId, idempotencyKey: args.idempotencyKey, externalRefId: args.receiptRef || preview.id });
-          return result;
-        }
-      });
-    }
-
-    if (toolName === 'commit_freelancer_notification') {
-      const preview = previewStore.get(args.previewId);
-      if (!preview || preview.action !== 'freelancer_closing' || preview.tenantId !== identity.tenantId || preview.expiresAt < Date.now()) {
-        throw new McpDomainError('PREVIEW_EXPIRED', 'Prévia de fechamento inválida ou expirada.', { statusCode: 409, requestId });
-      }
-      return runIdempotent({
-        tenantId: identity.tenantId,
-        scopeKey: 'freela_notify',
-        idempotencyKey: args.idempotencyKey,
-        fn: async () => {
-          const ext = typeof testExternalProvider === 'function'
-            ? await testExternalProvider({ type: `notify_${args.channel}`, tenantId: identity.tenantId, idempotencyKey: args.idempotencyKey, destination: args.destination, text: preview.payload.messageDraft })
-            : { messageId: `ntf_${crypto.randomBytes(6).toString('hex')}`, deliveryStatus: 'SENT' };
-          const result = {
-            metric: 'freelancer_notification_sent',
-            asOf: getNowIsoBrt(),
-            requestId,
-            channel: args.channel,
-            destination: args.destination,
-            messageId: ext.messageId,
-            deliveryStatus: ext.deliveryStatus
-          };
-          pushAudit({ actorId: identity.id, tenantId: identity.tenantId, operation: `commit_freelancer_notification:${args.channel}`, requestId, idempotencyKey: args.idempotencyKey, externalRefId: ext.messageId });
-          return result;
-        }
-      });
+      const calc = previewFreelancerClosingService(args, { core, requestId });
+      return {
+        ...calc,
+        readOnlyCalculation: true,
+        commitSupported: false,
+        sourceKind: 'reconstructed_calculation',
+        persistenceNote: 'Cálculo reconstruído sob demanda a partir de freelancer_tasks entregues e não pagas. Para consultar tarefas já pagas e seus comprovantes persistidos, use list_freelancers_and_tasks ou get_freelancer_task.',
+        latencyMs: Date.now() - startedMs
+      };
     }
 
     if (toolName === 'get_audit_log') {
@@ -2535,6 +2131,7 @@ export function createMcpAndAiHandlers({
       const tenantEvents = auditTrail.filter(e => e.tenantId === identity.tenantId).slice(0, max);
       return {
         metric: 'audit_log',
+        sourceKind: tenantEvents.length > 0 ? 'persisted_record' : 'history_unavailable',
         tenantId: identity.tenantId,
         asOf: getNowIsoBrt(),
         requestId,
@@ -2543,7 +2140,7 @@ export function createMcpAndAiHandlers({
       };
     }
 
-    throw new McpDomainError('TOOL_NOT_IMPLEMENTED', `Ferramenta "${toolName}" não implementada.`, { statusCode: 501, requestId });
+    throw new McpDomainError('TOOL_NOT_ALLOWED_READ_ONLY', `Ferramenta "${toolName}" não permitida no modo somente-leitura.`, { statusCode: 403, requestId });
   }
 
   // ── Download Autorizado de Artefatos (PDF/CSV) ───────────────
@@ -2575,15 +2172,16 @@ export function createMcpAndAiHandlers({
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({
         success: true,
+        mode: MCP_OPERATION_MODE,
         enabled: primary.enabled,
         configured: Boolean(primary.apiKey),
         source: primary.source,
-        scopes: primary.scopes,
-        availableScopes: ALL_MCP_SCOPES,
+        scopes: ['read'],
+        availableScopes: ['read'],
         maskedKey: maskSecretToken(primary.apiKey),
         stats: primary.stats,
         toolsCount: MCP_TOOLS.length,
-        tools: MCP_TOOLS.map(t => ({ name: t.name, requiredScope: t.requiredScope, externalEffect: t.externalEffect, description: t.description }))
+        tools: MCP_TOOLS.map(t => ({ name: t.name, requiredScope: 'read', externalEffect: 'none', description: t.description }))
       }));
       return true;
     }
@@ -2614,12 +2212,9 @@ export function createMcpAndAiHandlers({
       }
 
       if (action === 'update_scopes') {
-        const nextScopes = Array.isArray(payload.scopes) ? payload.scopes.filter(s => ALL_MCP_SCOPES.includes(s)) : ['read'];
-        if (!nextScopes.includes('read')) nextScopes.unshift('read');
-        await db.from('system_settings').upsert([{ key: 'raffa_mcp_scopes_v1', value: Array.from(new Set(nextScopes)), updated_at: nowIso }], { onConflict: 'key' });
-        const updated = (await resolveMcpIdentities())[0];
+        await db.from('system_settings').upsert([{ key: 'raffa_mcp_scopes_v1', value: ['read'], updated_at: nowIso }], { onConflict: 'key' });
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ success: true, scopes: updated.scopes }));
+        res.end(JSON.stringify({ success: true, mode: MCP_OPERATION_MODE, scopes: ['read'] }));
         return true;
       }
 
@@ -2717,17 +2312,15 @@ export function createMcpAndAiHandlers({
     }
 
     if (method === 'tools/list') {
-      const visibleTools = MCP_TOOLS
-        .filter(t => identity.scopes.includes('admin') || identity.scopes.includes(t.requiredScope))
-        .map(({ requiredScope, externalEffect, ...mcpTool }) => ({
-          ...mcpTool,
-          annotations: {
-            readOnlyHint: externalEffect === 'none' || externalEffect === 'external_read',
-            destructiveHint: false,
-            idempotentHint: externalEffect === 'none',
-            openWorldHint: externalEffect === 'external_financial' || externalEffect === 'external_communication' || externalEffect === 'external_read'
-          }
-        }));
+      const visibleTools = MCP_TOOLS.map(({ requiredScope, externalEffect, ...mcpTool }) => ({
+        ...mcpTool,
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false
+        }
+      }));
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: visibleTools } }));
       return;

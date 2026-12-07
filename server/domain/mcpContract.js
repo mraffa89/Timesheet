@@ -137,15 +137,18 @@ export function isRevenueActiveInMonth(rev, targetYm) {
 }
 
 export function isExpenseActiveInMonth(exp, targetYm) {
-  if (!exp?.startMonth || !targetYm) return false;
-  const diff = getMonthDiff(exp.startMonth, targetYm);
+  if (!exp || !targetYm) return false;
+  if (exp.isActive === false || exp.deleted === true || exp.paused === true) return false;
+  const effectiveStart = exp.startMonth || (exp.date ? String(exp.date).slice(0, 7) : null);
+  if (!effectiveStart) return false;
+  const diff = getMonthDiff(effectiveStart, targetYm);
   if (diff < 0) return false;
+  if (exp.endMonth && targetYm > exp.endMonth) return false;
   if (exp.recurrence === 'once') return diff === 0;
   if (exp.recurrence === 'period') {
     const count = Math.max(1, parseInt(exp.monthsCount, 10) || 1);
     return diff < count;
   }
-  if (exp.endMonth && targetYm > exp.endMonth) return false;
   return true;
 }
 
