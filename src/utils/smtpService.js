@@ -30,6 +30,7 @@ export async function testSmtpConnection(customConfig = null) {
 
   const response = await fetch('/api/test-smtp', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config)
   });
@@ -77,6 +78,7 @@ export async function sendDirectEmail({
 
   const response = await fetch('/api/send-email', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
   });

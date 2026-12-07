@@ -85,7 +85,13 @@ import {
   getSystemSettingsDb,
   saveSystemSettingsDb
 } from './lib/supabase';
-import { testAsaasConnection, fetchAsaasAccountFiscalInfo, parseIssRate, formatIssRatePtBr } from './utils/asaasIntegration';
+import {
+  getAsaasServerConfig,
+  saveAsaasServerConfig,
+  fetchAsaasAccountFiscalInfo,
+  parseIssRate,
+  formatIssRatePtBr
+} from './utils/asaasIntegration';
 
 const defaultCompanyProfile = {
   brandName: 'Matheus Raffa',
@@ -159,7 +165,7 @@ function App() {
   });
 
   const [authEmailForm, setAuthEmailForm] = useState(() => localStorage.getItem('raffa_auth_email') || 'contato@matheusraffa.com.br');
-  const [authPassForm, setAuthPassForm] = useState(() => localStorage.getItem('raffa_auth_pass') || 'admin123');
+  const [authPassForm, setAuthPassForm] = useState('');
   const [authSuccessMessage, setAuthSuccessMessage] = useState(false);
 
   const [activeTab, setActiveTab] = useState('dashboard');
@@ -250,8 +256,15 @@ function App() {
   });
   const [isLoading, setIsLoading] = useState(true);
   const [isOnline, setIsOnline] = useState(false);
-  const [asaasToken, setAsaasToken] = useState(localStorage.getItem('raffa_asaas_token') || '');
-  const [asaasEnv, setAsaasEnv] = useState(localStorage.getItem('raffa_asaas_env') || 'sandbox');
+  // Segurança: o token real do Asaas NUNCA é armazenado no navegador (apenas input write-only para troca)
+  const [asaasToken, setAsaasToken] = useState('');
+  const [asaasServerInfo, setAsaasServerInfo] = useState({
+    configured: false,
+    env: localStorage.getItem('raffa_asaas_env') || 'production',
+    source: 'none',
+    maskedToken: ''
+  });
+  const [asaasEnv, setAsaasEnv] = useState(localStorage.getItem('raffa_asaas_env') || 'production');
   const [asaasAutoNfe, setAsaasAutoNfe] = useState(() => localStorage.getItem('raffa_asaas_auto_nfe') !== 'false');
   const [asaasNationalPortal, setAsaasNationalPortal] = useState(() => localStorage.getItem('raffa_asaas_national_portal') !== 'false');
   const [asaasServiceCode, setAsaasServiceCode] = useState(() => localStorage.getItem('raffa_asaas_service_code_manual') || localStorage.getItem('raffa_asaas_municipal_service_code') || '');
@@ -468,7 +481,10 @@ function App() {
                 }
               };
 
-              applyString('raffa_asaas_token', setAsaasToken);
+              // Limpa resquícios antigos de segredos que não devem mais existir no navegador
+              localStorage.removeItem('raffa_asaas_token');
+              localStorage.removeItem('raffa_auth_pass');
+
               applyString('raffa_asaas_env', setAsaasEnv);
               if (cloudSettings.raffa_asaas_auto_nfe !== undefined) {
                 const boolVal = String(cloudSettings.raffa_asaas_auto_nfe) !== 'false';
@@ -827,12 +843,50 @@ function App() {
     }
   };
 
+  // Valida sessão HttpOnly do Administrador no backend e carrega status seguro do Asaas (sem expor token)
+  const refreshAsaasServerStatus = async () => {
+    try {
+      const cfg = await getAsaasServerConfig();
+      if (cfg && typeof cfg.configured === 'boolean') {
+        setAsaasServerInfo(cfg);
+        if (cfg.env) {
+          setAsaasEnv(cfg.env);
+          localStorage.setItem('raffa_asaas_env', cfg.env);
+        }
+      }
+    } catch (_) {}
+  };
+
+  useEffect(() => {
+    // Limpa imediatamente quaisquer chaves sensíveis legadas do localStorage
+    localStorage.removeItem('raffa_asaas_token');
+    localStorage.removeItem('raffa_auth_pass');
+
+    if (userSession?.role !== 'Administrador') return;
+    let cancelled = false;
+
+    fetch('/api/auth/me', { method: 'GET', credentials: 'same-origin' })
+      .then(res => res.json().catch(() => ({ authenticated: false })))
+      .then(data => {
+        if (cancelled) return;
+        if (!data.authenticated) {
+          // Sessão antiga (pré-v1.11.0) sem cookie HttpOnly no backend -> solicita novo login seguro
+          localStorage.removeItem('raffa_session_user');
+          setUserSession(null);
+          return;
+        }
+        refreshAsaasServerStatus();
+      })
+      .catch(() => {});
+
+    return () => { cancelled = true; };
+  }, [userSession?.role, userSession?.loggedAt]);
+
   const handleSaveAsaasSettings = async () => {
-    if (!asaasToken.trim()) {
+    if (!asaasToken.trim() && !asaasServerInfo?.configured) {
       setAsaasTestStatus({ type: 'error', text: 'Por favor, informe a Chave de API (Token) do Asaas.' });
       return;
     }
-    localStorage.setItem('raffa_asaas_token', asaasToken.trim());
     localStorage.setItem('raffa_asaas_env', asaasEnv);
     localStorage.setItem('raffa_asaas_auto_nfe', asaasAutoNfe.toString());
     localStorage.setItem('raffa_asaas_national_portal', asaasNationalPortal.toString());
@@ -841,7 +895,6 @@ function App() {
 
     const parsedIss = parseIssRate(providerIssRate);
     const cloudAsaasPayload = {
-      raffa_asaas_token: asaasToken.trim(),
       raffa_asaas_env: asaasEnv,
       raffa_asaas_auto_nfe: asaasAutoNfe.toString(),
       raffa_asaas_national_portal: asaasNationalPortal.toString(),
@@ -861,12 +914,15 @@ function App() {
     }
     await syncSettingsToCloud(cloudAsaasPayload);
     
-    setAsaasTestStatus({ type: 'info', text: 'Testando conexão e sincronizando parâmetros fiscais (Portal Nacional) com a API do Asaas...' });
+    setAsaasTestStatus({ type: 'info', text: 'Salvando chave criptografada no backend e validando conexão direta servidor ↔ Asaas...' });
     try {
-      await testAsaasConnection(asaasToken.trim(), asaasEnv);
+      const savedCfg = await saveAsaasServerConfig({ token: asaasToken.trim(), env: asaasEnv });
+      setAsaasServerInfo(savedCfg);
+      setAsaasToken(''); // Limpa imediatamente o campo após envio seguro ao servidor
+
       let fiscalSummary = '';
       try {
-        const fiscalInfo = await fetchAsaasAccountFiscalInfo(asaasToken.trim(), asaasEnv);
+        const fiscalInfo = await fetchAsaasAccountFiscalInfo();
         if (fiscalInfo) {
           if (!asaasServiceCode.trim() && fiscalInfo.municipalServiceCode) {
             setAsaasServiceCode(fiscalInfo.municipalServiceCode);
@@ -882,10 +938,10 @@ function App() {
       } catch (_) {}
       setAsaasTestStatus({
         type: 'success',
-        text: `✓ Integração Asaas e configurações de NFS-e salvas e validadas com sucesso!${fiscalSummary}`
+        text: `✓ ${savedCfg.message || 'Integração Asaas salva e validada via backend seguro!'}${fiscalSummary}`
       });
     } catch (err) {
-      setAsaasTestStatus({ type: 'error', text: `Configurações salvas, mas a API do Asaas retornou: ${err.message}. Verifique se o ambiente (${asaasEnv === 'production' ? 'Produção' : 'Sandbox'}) corresponde à chave informada.` });
+      setAsaasTestStatus({ type: 'error', text: `Falha ao validar no backend com o Asaas: ${err.message}` });
     }
   };
 
@@ -977,21 +1033,42 @@ function App() {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } catch (_) {}
     localStorage.removeItem('raffa_session_user');
+    localStorage.removeItem('raffa_asaas_token');
+    localStorage.removeItem('raffa_auth_pass');
+    setAsaasServerInfo({ configured: false, env: 'production', source: 'none', maskedToken: '' });
     setUserSession(null);
   };
 
-  const handleSaveAuthCredentials = (e) => {
+  const handleSaveAuthCredentials = async (e) => {
     e.preventDefault();
-    localStorage.setItem('raffa_auth_email', authEmailForm.trim());
-    localStorage.setItem('raffa_auth_pass', authPassForm.trim());
-    syncSettingsToCloud({
-      raffa_auth_email: authEmailForm.trim(),
-      raffa_auth_pass: authPassForm.trim()
-    });
-    setAuthSuccessMessage(true);
-    setTimeout(() => setAuthSuccessMessage(false), 3000);
+    try {
+      const res = await fetch('/api/auth/credentials', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          email: authEmailForm.trim(),
+          password: authPassForm.trim()
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        alert(data.error || 'Erro ao atualizar credenciais no servidor.');
+        return;
+      }
+      localStorage.setItem('raffa_auth_email', authEmailForm.trim());
+      localStorage.removeItem('raffa_auth_pass');
+      setAuthPassForm('');
+      setAuthSuccessMessage(true);
+      setTimeout(() => setAuthSuccessMessage(false), 3000);
+    } catch (err) {
+      alert(`Erro ao salvar credenciais: ${err.message}`);
+    }
   };
 
   const handleResetSystem = async () => {
@@ -1917,6 +1994,7 @@ function App() {
               clients={clients} 
               extraRevenues={extraRevenues}
               revenueCategories={revenueCategories}
+              asaasConfigured={Boolean(asaasServerInfo?.configured)}
               excludedProjectionSubs={excludedProjectionSubs}
               cancelledSubs={cancelledSubs}
               onAddExtraRevenue={handleAddExtraRevenue}
@@ -1993,6 +2071,7 @@ function App() {
               extraRevenues={extraRevenues}
               revenueCategories={revenueCategories}
               expenseCategories={expenseCategories}
+              asaasConfigured={Boolean(asaasServerInfo?.configured)}
               onAddExtraRevenue={handleAddExtraRevenue}
               onUpdateExtraRevenue={handleUpdateExtraRevenue}
               onDeleteExtraRevenue={handleDeleteExtraRevenue}
@@ -2640,10 +2719,12 @@ function App() {
                     </div>
 
                     <div className="flex flex-col gap-1">
-                      <label className="font-semibold text-gray-700" htmlFor="auth-pass">Senha de Acesso ao Sistema</label>
+                      <label className="font-semibold text-gray-700" htmlFor="auth-pass">Nova Senha de Acesso ao Sistema (mín. 6 caracteres)</label>
                       <input 
                         id="auth-pass"
                         type="password" 
+                        placeholder="Digite a nova senha para atualizar no servidor"
+                        minLength={6}
                         className="border border-gray-200 rounded-lg p-2.5 text-xs focus:outline-none focus:border-yellow-500 bg-white"
                         value={authPassForm}
                         onChange={(e) => setAuthPassForm(e.target.value)}
@@ -2735,25 +2816,55 @@ function App() {
 
                 {/* Asaas Integration Card */}
                 <div className="bg-white border border-gray-150 rounded-xl p-6 shadow-xs flex flex-col gap-4">
-                  <div>
-                    <h3 className="font-title text-base font-bold text-gray-900">Integração com o Asaas</h3>
-                    <p className="text-xs text-gray-500 mt-1 leading-relaxed">
-                      Configure suas chaves da API do Asaas para permitir a geração direta de faturas financeiras, emissão de cobranças e links de pagamento.
+                  <div className="flex flex-col gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="font-title text-base font-bold text-gray-900">Integração com o Asaas (Backend Seguro)</h3>
+                      {asaasServerInfo?.configured ? (
+                        <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                          ✓ Blindado no Servidor ({asaasServerInfo.source === 'env' ? 'Variável de Ambiente' : 'Cofre AES-256'})
+                        </span>
+                      ) : (
+                        <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                          Aguardando Chave no Servidor
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-gray-500 leading-relaxed">
+                      100% das chamadas ao Asaas são encapsuladas no backend Node.js com sessão autenticada (cookie HttpOnly), sem expor a API Key ou headers de navegador.
                     </p>
                   </div>
+
+                  {asaasServerInfo?.configured && (
+                    <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-950 flex flex-col gap-0.5">
+                      <span className="font-bold">
+                        Chave ativa protegida no backend: <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-emerald-200">{asaasServerInfo.maskedToken || '••••••••'}</code>
+                      </span>
+                      <span className="text-[11px] text-emerald-800">
+                        {asaasServerInfo.source === 'env'
+                          ? 'Definida via variável de ambiente ASAAS_API_KEY no servidor (máxima segurança).'
+                          : 'Armazenada com criptografia AES-256-GCM no servidor (nunca enviada ao navegador).'}
+                      </span>
+                    </div>
+                  )}
                   
                   <div className="flex flex-col gap-1">
-                    <label className="text-xs font-semibold text-gray-500" htmlFor="asaas-token">Token de Acesso Asaas (API Key)</label>
+                    <label className="text-xs font-semibold text-gray-500" htmlFor="asaas-token">
+                      {asaasServerInfo?.configured ? 'Substituir Token de Acesso Asaas (opcional)' : 'Token de Acesso Asaas (API Key)'}
+                    </label>
                     <input 
                       id="asaas-token"
                       type="password"
-                      placeholder="Cole sua API Key do Asaas"
-                      className="border border-gray-200 rounded-lg p-2.5 text-sm focus:outline-none focus:border-yellow-500 bg-white"
+                      disabled={asaasServerInfo?.source === 'env'}
+                      placeholder={
+                        asaasServerInfo?.source === 'env'
+                          ? 'Gerenciado pela variável ASAAS_API_KEY no Easypanel'
+                          : asaasServerInfo?.configured
+                            ? 'Deixe em branco para manter a chave atual ou cole uma nova para substituir'
+                            : 'Cole sua API Key do Asaas (será criptografada no backend)'
+                      }
+                      className="border border-gray-200 rounded-lg p-2.5 text-sm focus:outline-none focus:border-yellow-500 bg-white disabled:bg-gray-100 disabled:text-gray-500"
                       value={asaasToken}
-                      onChange={(e) => {
-                        setAsaasToken(e.target.value);
-                        localStorage.setItem('raffa_asaas_token', e.target.value);
-                      }}
+                      onChange={(e) => setAsaasToken(e.target.value)}
                     />
                   </div>
 

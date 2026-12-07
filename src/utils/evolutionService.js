@@ -138,6 +138,7 @@ export async function testEvolutionConnection(customConfig = null) {
   try {
     const response = await fetch('/api/evolution/test-connection', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config)
     });
@@ -194,6 +195,7 @@ export async function sendEvolutionWhatsApp({
   try {
     const response = await fetch('/api/evolution/send-message', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });

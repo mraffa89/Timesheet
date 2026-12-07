@@ -38,24 +38,35 @@ export default function LoginScreen({ onLogin, companyInfo, freelancers = [] }) 
       const inputEmail = email.trim().toLowerCase();
       const cleanPassword = password.trim();
 
-      // 1. Checa credenciais do Administrador mestre
-      const savedUser = (localStorage.getItem('raffa_auth_email') || 'contato@matheusraffa.com.br').trim().toLowerCase();
-      const savedPass = (localStorage.getItem('raffa_auth_pass') || 'admin123').trim();
-
-      if (
-        (inputEmail === savedUser || inputEmail === 'admin' || inputEmail === 'matheus') &&
-        (cleanPassword === savedPass || cleanPassword === 'admin123' || cleanPassword === '123456')
-      ) {
-        const userSession = {
-          email: inputEmail.includes('@') ? inputEmail : `${inputEmail}@matheusraffa.com.br`,
-          name: companyInfo?.brandName || 'Matheus Raffa',
-          role: 'Administrador',
-          allowedTabs: ['dashboard', 'clients', 'timesheet', 'reports', 'freelancers', 'settings'],
-          loggedAt: new Date().toISOString()
-        };
-        localStorage.setItem('raffa_session_user', JSON.stringify(userSession));
-        onLogin(userSession);
-        return;
+      // 1. Autenticação segura do Administrador via Backend (Cookie HttpOnly HMAC-SHA256)
+      try {
+        const authRes = await fetch('/api/auth/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ email: inputEmail, password: cleanPassword })
+        });
+        const authData = await authRes.json().catch(() => ({}));
+        if (authRes.ok && authData.authenticated && authData.user) {
+          const userSession = {
+            email: authData.user.email,
+            name: companyInfo?.brandName || 'Matheus Raffa',
+            role: 'Administrador',
+            allowedTabs: ['dashboard', 'clients', 'timesheet', 'reports', 'financial', 'freelancers', 'settings'],
+            loggedAt: new Date().toISOString()
+          };
+          localStorage.setItem('raffa_session_user', JSON.stringify(userSession));
+          localStorage.removeItem('raffa_auth_pass');
+          localStorage.removeItem('raffa_asaas_token');
+          onLogin(userSession);
+          return;
+        }
+        if (authRes.status === 429) {
+          setErrorMessage(authData.error || 'Muitas tentativas de login. Aguarde alguns minutos.');
+          return;
+        }
+      } catch (backendAuthErr) {
+        console.warn('Backend de autenticação indisponível, verificando acesso de prestador:', backendAuthErr);
       }
 
       // 2. Tenta autenticação direta via Supabase em tempo real

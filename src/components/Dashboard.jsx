@@ -90,6 +90,7 @@ export default function Dashboard({
   clients = [],
   extraRevenues = [],
   revenueCategories = DEFAULT_REVENUE_CATEGORIES,
+  asaasConfigured = false,
   excludedProjectionSubs = [],
   cancelledSubs = [],
   onAddExtraRevenue,
@@ -111,8 +112,7 @@ export default function Dashboard({
   });
 
   useEffect(() => {
-    const hasToken = !!(localStorage.getItem('raffa_asaas_token') || '').trim();
-    if (!hasToken) return;
+    if (!asaasConfigured) return;
     if (financialSnapshot && (financialSnapshot.monthsPastLoaded || 0) >= 14) return;
     let cancelled = false;
     fetchAsaasFinancialSnapshot({ monthsPast: 14, monthsFuture: 12 })
@@ -126,7 +126,7 @@ export default function Dashboard({
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, []);
+  }, [asaasConfigured]);
   // 1. Filtro de Período exclusivo ('current_month', 'prev_month', 'select_month')
   const [periodFilter, setPeriodFilter] = useState('current_month');
   const [selectedMonth, setSelectedMonth] = useState(() => {

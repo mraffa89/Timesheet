@@ -1,11 +1,52 @@
 /**
- * Utilitário de Integração Direta com a API do Asaas v3
- * Documentação oficial: https://docs.asaas.com/reference/comece-por-aqui
+ * Utilitário de Integração Segura com a API do Asaas v3 via Backend Encapsulado
+ * IMPORTANTE: Todas as requisições trafegam exclusivamente via /api/asaas/proxy (Node.js backend),
+ * sem jamais expor a API Key ou enviar headers de navegador (Referer/Origin/User-Agent) ao Asaas.
  */
 
-export function getAsaasBaseUrl(env = 'sandbox') {
-  // Sempre usa o proxy reverso do Nginx (em dev ou prod) para evitar bloqueio de CORS do navegador.
-  return env === 'production' ? '/api/asaas-prod' : '/api/asaas-sandbox';
+export function getAsaasBaseUrl() {
+  return '/api/asaas/proxy';
+}
+
+function asaasBackendFetch(pathOrUrl, options = {}) {
+  const url = pathOrUrl.startsWith('/api/') ? pathOrUrl : `${getAsaasBaseUrl()}${pathOrUrl}`;
+  return fetch(url, {
+    ...options,
+    credentials: 'same-origin'
+  });
+}
+
+/**
+ * Consulta no servidor o status da configuração do Asaas (NUNCA retorna o token em texto puro).
+ */
+export async function getAsaasServerConfig() {
+  const res = await fetch('/api/asaas/config', {
+    method: 'GET',
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' }
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { configured: false, env: 'production', source: 'none', maskedToken: '', error: data.error || '' };
+  }
+  return data;
+}
+
+/**
+ * Salva e testa no servidor (criptografado AES-256-GCM ou via variável de ambiente) a configuração do Asaas.
+ */
+export async function saveAsaasServerConfig({ token = '', env = 'production' } = {}) {
+  const res = await fetch('/api/asaas/config', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ token: String(token || '').trim(), env })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || `Erro HTTP ${res.status} ao salvar configuração do Asaas no servidor.`);
+  }
+  return data;
 }
 
 /**
@@ -71,23 +112,15 @@ export function getEffectiveClientIssInfo(client, providerIssOverride = undefine
 }
 
 /**
- * Testa a conexão com a API do Asaas
+ * Testa a conexão com a API do Asaas através do backend autenticado
  */
-export async function testAsaasConnection(tokenParam, envParam) {
-  const token = (tokenParam || localStorage.getItem('raffa_asaas_token') || '').trim();
-  const env = (envParam || localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
-
-  if (!token) {
-    throw new Error('Chave de API do Asaas não configurada.');
-  }
-
-  const baseUrl = getAsaasBaseUrl(env);
+export async function testAsaasConnection() {
+  const baseUrl = getAsaasBaseUrl();
 
   try {
-    const response = await fetch(`${baseUrl}/customers?limit=1`, {
+    const response = await asaasBackendFetch(`${baseUrl}/customers?limit=1`, {
       method: 'GET',
       headers: {
-        'access_token': token,
         'Content-Type': 'application/json'
       }
     });
@@ -102,7 +135,7 @@ export async function testAsaasConnection(tokenParam, envParam) {
       } catch (e) {}
 
       if (response.status === 401) {
-        throw new Error('Chave de API do Asaas inválida ou não autorizada. Verifique se a chave é válida e se o ambiente selecionado (Produção ou Sandbox) está correto.');
+        throw new Error(errorMsg || 'Chave de API do Asaas inválida ou sessão expirada. Verifique em Configurações.');
       }
       throw new Error(errorMsg);
     }
@@ -116,28 +149,20 @@ export async function testAsaasConnection(tokenParam, envParam) {
 }
 
 /**
- * Busca um cliente no Asaas pelo CNPJ ou CPF
+ * Busca um cliente no Asaas pelo CNPJ ou CPF (via backend seguro)
  */
 export async function fetchAsaasCustomerByCnpj(cnpj) {
-  const token = (localStorage.getItem('raffa_asaas_token') || '').trim();
-  const env = (localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
-
-  if (!token) {
-    throw new Error('Chave de API do Asaas não configurada. Acesse Configurações para adicionar seu Token do Asaas.');
-  }
-
   const cleanCnpj = (cnpj || '').replace(/[^0-9]/g, '');
   if (!cleanCnpj) {
     throw new Error('Por favor, informe um CNPJ ou CPF válido para a busca.');
   }
 
-  const baseUrl = getAsaasBaseUrl(env);
+  const baseUrl = getAsaasBaseUrl();
 
   try {
-    const response = await fetch(`${baseUrl}/customers?cpfCnpj=${cleanCnpj}`, {
+    const response = await asaasBackendFetch(`${baseUrl}/customers?cpfCnpj=${cleanCnpj}`, {
       method: 'GET',
       headers: {
-        'access_token': token,
         'Content-Type': 'application/json'
       }
     });
@@ -177,10 +202,9 @@ export async function fetchAsaasCustomerByCnpj(cnpj) {
       // Busca assinaturas ativas do cliente no Asaas para extrair o Fee Mensal Fixo (ex: contrato de 12 meses)
       let activeSubscription = null;
       try {
-        const subResponse = await fetch(`${baseUrl}/subscriptions?customer=${customer.id}`, {
+        const subResponse = await asaasBackendFetch(`${baseUrl}/subscriptions?customer=${customer.id}`, {
           method: 'GET',
           headers: {
-            'access_token': token,
             'Content-Type': 'application/json'
           }
         });
@@ -234,14 +258,7 @@ export async function fetchAsaasCustomerByCnpj(cnpj) {
  * Sincroniza todos os clientes cadastrados no Asaas, detectando assinaturas ativas e faturas futuras/pendentes
  */
 export async function syncAllAsaasClients() {
-  const token = (localStorage.getItem('raffa_asaas_token') || '').trim();
-  const env = (localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
-
-  if (!token) {
-    throw new Error('Chave de API do Asaas não configurada. Acesse Configurações para adicionar seu Token do Asaas.');
-  }
-
-  const baseUrl = getAsaasBaseUrl(env);
+  const baseUrl = getAsaasBaseUrl();
 
   try {
     // 1. Busca todos os clientes do Asaas (com paginação até 500)
@@ -251,10 +268,9 @@ export async function syncAllAsaasClients() {
     let hasMore = true;
 
     while (hasMore && offset < 500) {
-      const custRes = await fetch(`${baseUrl}/customers?offset=${offset}&limit=${limit}`, {
+      const custRes = await asaasBackendFetch(`${baseUrl}/customers?offset=${offset}&limit=${limit}`, {
         method: 'GET',
         headers: {
-          'access_token': token,
           'Content-Type': 'application/json'
         }
       });
@@ -303,10 +319,9 @@ export async function syncAllAsaasClients() {
       let subOffset = 0;
       let subHasMore = true;
       while (subHasMore && subOffset < 500) {
-        const subRes = await fetch(`${baseUrl}/subscriptions?status=ACTIVE&offset=${subOffset}&limit=${limit}`, {
+        const subRes = await asaasBackendFetch(`${baseUrl}/subscriptions?status=ACTIVE&offset=${subOffset}&limit=${limit}`, {
           method: 'GET',
           headers: {
-            'access_token': token,
             'Content-Type': 'application/json'
           }
         });
@@ -337,10 +352,9 @@ export async function syncAllAsaasClients() {
     const activePaymentsCustomerSet = new Set();
     try {
       const todayStr = new Date().toISOString().split('T')[0];
-      const payRes = await fetch(`${baseUrl}/payments?dueDate[ge]=${todayStr}&limit=100`, {
+      const payRes = await asaasBackendFetch(`${baseUrl}/payments?dueDate[ge]=${todayStr}&limit=100`, {
         method: 'GET',
         headers: {
-          'access_token': token,
           'Content-Type': 'application/json'
         }
       });
@@ -418,13 +432,6 @@ export async function syncAllAsaasClients() {
  * Cria cobrança no Asaas vinculada ao cliente e mês selecionado
  */
 export async function createAsaasBilling(params = {}) {
-  const token = params.apiKey || localStorage.getItem('raffa_asaas_token');
-  const env = params.environment || localStorage.getItem('raffa_asaas_env') || 'sandbox';
-
-  if (!token) {
-    throw new Error('Chave de API do Asaas não configurada. Acesse Configurações para adicionar seu Token do Asaas.');
-  }
-
   const clientName = params.client?.name || params.clientName || 'Cliente';
   const clientEmail = params.client?.email || params.clientEmail || '';
   const clientCnpj = (params.client?.cnpj || params.client?.cpfCnpj || '').replace(/[^0-9]/g, '');
@@ -439,7 +446,7 @@ export async function createAsaasBilling(params = {}) {
     throw new Error('O valor do faturamento deve ser maior que zero para gerar uma cobrança.');
   }
 
-  const baseUrl = getAsaasBaseUrl(env);
+  const baseUrl = getAsaasBaseUrl();
 
   // Formata mês/ano para MM/AAAA (ex: 2026-07 -> 07/2026)
   let monthYearFormatted = period;
@@ -503,10 +510,9 @@ export async function createAsaasBilling(params = {}) {
     }
     
     if (searchUrl) {
-      const searchResponse = await fetch(searchUrl, {
+      const searchResponse = await asaasBackendFetch(searchUrl, {
         method: 'GET',
         headers: {
-          'access_token': token,
           'Content-Type': 'application/json'
         }
       });
@@ -529,10 +535,9 @@ export async function createAsaasBilling(params = {}) {
         address: clientAddress || undefined
       };
 
-      const createCustResponse = await fetch(`${baseUrl}/customers`, {
+      const createCustResponse = await asaasBackendFetch(`${baseUrl}/customers`, {
         method: 'POST',
         headers: {
-          'access_token': token,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify(createCustBody)
@@ -554,10 +559,9 @@ export async function createAsaasBilling(params = {}) {
     }
 
     // 3. Cria a cobrança no Asaas (Cobrança direta com Boleto / PIX, sem 'perguntar ao cliente')
-    const paymentResponse = await fetch(`${baseUrl}/payments`, {
+    const paymentResponse = await asaasBackendFetch(`${baseUrl}/payments`, {
       method: 'POST',
       headers: {
-        'access_token': token,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
@@ -584,11 +588,8 @@ export async function createAsaasBilling(params = {}) {
     const paymentData = await paymentResponse.json();
     
     // 4. Busca o QR Code e chave Copia e Cola do PIX para embutir no relatório
-    const pixResponse = await fetch(`${baseUrl}/payments/${paymentData.id}/pixQrCode`, {
-      method: 'GET',
-      headers: {
-        'access_token': token
-      }
+    const pixResponse = await asaasBackendFetch(`${baseUrl}/payments/${paymentData.id}/pixQrCode`, {
+      method: 'GET'
     }).catch(() => null);
 
     let pixCode = '';
@@ -679,14 +680,11 @@ export function sanitizeFileName(str) {
  * @param {boolean} availableAfterPayment - Se true, restringe para após o pagamento. Padrão false (disponível a qualquer momento).
  */
 export async function attachDocumentToAsaasPayment(paymentId, pdfBlob, fileName, availableAfterPayment = false) {
-  const token = localStorage.getItem('raffa_asaas_token');
-  const env = localStorage.getItem('raffa_asaas_env') || 'sandbox';
-
-  if (!token || !paymentId || !pdfBlob) {
+  if (!paymentId || !pdfBlob) {
     return { success: false, error: 'Parâmetros insuficientes para upload do documento anexo.' };
   }
 
-  const baseUrl = getAsaasBaseUrl(env);
+  const baseUrl = getAsaasBaseUrl();
 
   try {
     const formData = new FormData();
@@ -697,11 +695,8 @@ export async function attachDocumentToAsaasPayment(paymentId, pdfBlob, fileName,
     formData.append('type', 'DOCUMENT');
     formData.append('availableAfterPayment', availableAfterPayment ? 'true' : 'false');
 
-    const response = await fetch(`${baseUrl}/payments/${paymentId}/documents`, {
+    const response = await asaasBackendFetch(`${baseUrl}/payments/${paymentId}/documents`, {
       method: 'POST',
-      headers: {
-        'access_token': token
-      },
       body: formData
     });
 
@@ -732,12 +727,8 @@ export async function attachDocumentToAsaasPayment(paymentId, pdfBlob, fileName,
  * @param {string} [environment]
  * @returns {Promise<{issRate: number|null, municipalServiceId: string|null, municipalServiceName: string|null, municipalServiceCode: string|null, cnae: string|null, isNationalPortal: boolean}|null>}
  */
-export async function fetchAsaasAccountFiscalInfo(apiKey, environment) {
-  const token = (apiKey || localStorage.getItem('raffa_asaas_token') || '').trim();
-  const env = (environment || localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
-  const baseUrl = getAsaasBaseUrl(env);
-
-  if (!token) return null;
+export async function fetchAsaasAccountFiscalInfo() {
+  const baseUrl = getAsaasBaseUrl();
 
   const forceNationalPortal = localStorage.getItem('raffa_asaas_national_portal') !== 'false';
   let isNationalPortal = forceNationalPortal;
@@ -751,9 +742,8 @@ export async function fetchAsaasAccountFiscalInfo(apiKey, environment) {
   // No Portal Nacional (obrigatório desde 01/11), o Asaas não disponibiliza /fiscalInfo/services e exige municipalServiceId = null.
   if (!forceNationalPortal) {
     try {
-      const srvRes = await fetch(`${baseUrl}/fiscalInfo/services?limit=10`, {
-        method: 'GET',
-        headers: { 'access_token': token }
+      const srvRes = await asaasBackendFetch(`${baseUrl}/fiscalInfo/services?limit=10`, {
+        method: 'GET'
       });
       if (srvRes.ok) {
         const srvData = await srvRes.json();
@@ -786,9 +776,8 @@ export async function fetchAsaasAccountFiscalInfo(apiKey, environment) {
 
   // 2. Consulta as informações fiscais gerais configuradas na conta do Asaas (GET /fiscalInfo)
   try {
-    const fiRes = await fetch(`${baseUrl}/fiscalInfo`, {
-      method: 'GET',
-      headers: { 'access_token': token }
+    const fiRes = await asaasBackendFetch(`${baseUrl}/fiscalInfo`, {
+      method: 'GET'
     });
     if (fiRes.ok) {
       const fiData = await fiRes.json();
@@ -810,9 +799,8 @@ export async function fetchAsaasAccountFiscalInfo(apiKey, environment) {
 
   // 3. Consulta notas fiscais recentes/agendadas na conta (priorizando notas do Portal Nacional sem municipalServiceId)
   try {
-    const invRes = await fetch(`${baseUrl}/invoices?limit=10`, {
-      method: 'GET',
-      headers: { 'access_token': token }
+    const invRes = await asaasBackendFetch(`${baseUrl}/invoices?limit=10`, {
+      method: 'GET'
     });
     if (invRes.ok) {
       const invData = await invRes.json();
@@ -845,17 +833,15 @@ export async function fetchAsaasAccountFiscalInfo(apiKey, environment) {
   // 4. Caso ainda não tenha encontrado o código do serviço, verifica configurações de NFS-e de assinaturas ativas
   if (!municipalServiceCode) {
     try {
-      const subRes = await fetch(`${baseUrl}/subscriptions?status=ACTIVE&limit=5`, {
-        method: 'GET',
-        headers: { 'access_token': token }
+      const subRes = await asaasBackendFetch(`${baseUrl}/subscriptions?status=ACTIVE&limit=5`, {
+        method: 'GET'
       });
       if (subRes.ok) {
         const subData = await subRes.json();
         const subs = subData?.data || [];
         for (const sub of subs) {
-          const setRes = await fetch(`${baseUrl}/subscriptions/${sub.id}/invoiceSettings`, {
-            method: 'GET',
-            headers: { 'access_token': token }
+          const setRes = await asaasBackendFetch(`${baseUrl}/subscriptions/${sub.id}/invoiceSettings`, {
+            method: 'GET'
           });
           if (setRes.ok) {
             const setJson = await setRes.json();
@@ -910,15 +896,11 @@ export async function scheduleAsaasInvoiceForPayment({
   amount,
   period,
   dueDate,
-  client,
-  apiKey,
-  environment
+  client
 }) {
-  const token = (apiKey || localStorage.getItem('raffa_asaas_token') || '').trim();
-  const env = (environment || localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
-  const baseUrl = getAsaasBaseUrl(env);
+  const baseUrl = getAsaasBaseUrl();
 
-  if (!token || !paymentId) {
+  if (!paymentId) {
     return { 
       success: false, 
       invoiceScheduled: false, 
@@ -949,7 +931,7 @@ export async function scheduleAsaasInvoiceForPayment({
 
   let accountFiscal = null;
   try {
-    accountFiscal = await fetchAsaasAccountFiscalInfo(token, env);
+    accountFiscal = await fetchAsaasAccountFiscalInfo();
   } catch (e) {
     console.warn("Aviso ao consultar dados fiscais ao vivo no Asaas:", e);
   }
@@ -1003,10 +985,9 @@ export async function scheduleAsaasInvoiceForPayment({
   const formattedIssDisplay = formatIssRatePtBr(effectiveIssRate);
 
   try {
-    const invoiceResponse = await fetch(`${baseUrl}/invoices`, {
+    const invoiceResponse = await asaasBackendFetch(`${baseUrl}/invoices`, {
       method: 'POST',
       headers: {
-        'access_token': token,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify(invoicePayload)
@@ -1099,13 +1080,6 @@ export async function createAsaasPixTransfer({
   description = 'Pagamento de Prestador MHB Raffa',
   scheduleDate = null
 }) {
-  const token = (localStorage.getItem('raffa_asaas_token') || '').trim();
-  const env = (localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
-
-  if (!token) {
-    throw new Error('Chave de API do Asaas não configurada nas Configurações.');
-  }
-
   const numericValue = parseFloat(value);
   if (!numericValue || numericValue <= 0) {
     throw new Error('Valor inválido para transferência PIX.');
@@ -1136,13 +1110,12 @@ export async function createAsaasPixTransfer({
     payload.scheduleDate = scheduleDate;
   }
 
-  const baseUrl = getAsaasBaseUrl(env);
+  const baseUrl = getAsaasBaseUrl();
 
   try {
-    const response = await fetch(`${baseUrl}/transfers`, {
+    const response = await asaasBackendFetch(`${baseUrl}/transfers`, {
       method: 'POST',
       headers: {
-        'access_token': token,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify(payload)
@@ -1180,18 +1153,14 @@ export async function createAsaasPixTransfer({
  * Consulta o comprovante de uma transferência realizada no Asaas
  */
 export async function fetchAsaasTransferReceipt(transferId) {
-  const token = (localStorage.getItem('raffa_asaas_token') || '').trim();
-  const env = (localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
+  if (!transferId) return null;
 
-  if (!token || !transferId) return null;
-
-  const baseUrl = getAsaasBaseUrl(env);
+  const baseUrl = getAsaasBaseUrl();
 
   try {
-    const response = await fetch(`${baseUrl}/transfers/${transferId}`, {
+    const response = await asaasBackendFetch(`${baseUrl}/transfers/${transferId}`, {
       method: 'GET',
       headers: {
-        'access_token': token,
         'Content-Type': 'application/json'
       }
     });
@@ -1250,16 +1219,9 @@ export function advanceDateByAsaasCycle(isoDate, cycle = 'MONTHLY', steps = 1) {
  * - Cobranças emitidas (recebidas, pendentes e vencidas) no intervalo de meses passado + futuro
  */
 export async function fetchAsaasFinancialSnapshot({ monthsPast = 14, monthsFuture = 12 } = {}) {
-  const token = (localStorage.getItem('raffa_asaas_token') || '').trim();
-  const env = (localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
-
-  if (!token) {
-    throw new Error('Chave de API do Asaas não configurada. Acesse Configurações para informar seu Token do Asaas.');
-  }
-
-  const baseUrl = getAsaasBaseUrl(env);
+  const env = (localStorage.getItem('raffa_asaas_env') || 'production').trim();
+  const baseUrl = getAsaasBaseUrl();
   const headers = {
-    'access_token': token,
     'Content-Type': 'application/json'
   };
 
@@ -1271,7 +1233,7 @@ export async function fetchAsaasFinancialSnapshot({ monthsPast = 14, monthsFutur
 
     while (hasMore && offset < maxItems) {
       const sep = endpointBase.includes('?') ? '&' : '?';
-      const res = await fetch(`${baseUrl}${endpointBase}${sep}offset=${offset}&limit=${limit}`, {
+      const res = await asaasBackendFetch(`${baseUrl}${endpointBase}${sep}offset=${offset}&limit=${limit}`, {
         method: 'GET',
         headers
       });
@@ -1369,7 +1331,7 @@ export async function fetchAsaasFinancialSnapshot({ monthsPast = 14, monthsFutur
 
       if (sub.maxPayments && Number(sub.maxPayments) > 0) {
         try {
-          const spRes = await fetch(`${baseUrl}/subscriptions/${sub.id}/payments?limit=1`, {
+          const spRes = await asaasBackendFetch(`${baseUrl}/subscriptions/${sub.id}/payments?limit=1`, {
             method: 'GET',
             headers
           });
@@ -1455,12 +1417,6 @@ export async function renewAsaasSubscription({
   firstInvoiceDescription,
   standardDescription
 }) {
-  const token = (localStorage.getItem('raffa_asaas_token') || '').trim();
-  const env = (localStorage.getItem('raffa_asaas_env') || 'sandbox').trim();
-
-  if (!token) {
-    throw new Error('Chave de API do Asaas não configurada.');
-  }
   if (!customerId) {
     throw new Error('Cliente Asaas não identificado.');
   }
@@ -1472,14 +1428,13 @@ export async function renewAsaasSubscription({
     throw new Error('Informe a data de vencimento da 1ª fatura da nova rodada.');
   }
 
-  const baseUrl = getAsaasBaseUrl(env);
+  const baseUrl = getAsaasBaseUrl();
   const headers = {
-    'access_token': token,
     'Content-Type': 'application/json'
   };
 
   // 1. Cria a 1ª fatura com a descrição de renovação + reajuste aplicado
-  const firstPayRes = await fetch(`${baseUrl}/payments`, {
+  const firstPayRes = await asaasBackendFetch(`${baseUrl}/payments`, {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -1523,7 +1478,7 @@ export async function renewAsaasSubscription({
       subPayload.maxPayments = remainingForSub;
     }
 
-    const subRes = await fetch(`${baseUrl}/subscriptions`, {
+    const subRes = await asaasBackendFetch(`${baseUrl}/subscriptions`, {
       method: 'POST',
       headers,
       body: JSON.stringify(subPayload)

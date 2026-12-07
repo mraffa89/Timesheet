@@ -630,7 +630,6 @@ function mapFreelancerTaskFromDb(db) {
 // ═══════════════════════════════════════════════════════════════
 
 export const CLOUD_SETTING_KEYS = [
-  'raffa_asaas_token',
   'raffa_asaas_env',
   'raffa_asaas_auto_nfe',
   'raffa_asaas_national_portal',
@@ -657,7 +656,6 @@ export const CLOUD_SETTING_KEYS = [
   'raffa_company_info',
   'raffa_service_categories_v1',
   'raffa_auth_email',
-  'raffa_auth_pass',
   'raffa_fiscal_webhook_key',
   'raffa_planyway_board_map_v1',
   'raffa_extra_revenues_v1',

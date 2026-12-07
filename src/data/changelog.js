@@ -3,6 +3,17 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.11.0',
+    date: '07/12/2026',
+    title: 'Blindagem de Segurança Asaas (100% Backend, Zero Exposição no Navegador)',
+    changes: [
+      'Todas as chamadas à API do Asaas foram encapsuladas no backend Node.js (/api/asaas/proxy), eliminando os proxies diretos do Nginx e removendo qualquer envio de Referer, Origin ou User-Agent de navegador ao Asaas.',
+      'Chave de API do Asaas removida 100% do navegador (localStorage e tráfego HTTP), passando a operar exclusivamente no servidor via variável de ambiente ASAAS_API_KEY ou cofre criptografado AES-256-GCM.',
+      'Autenticação de Administrador migrada para sessão assinada no servidor via Cookie HttpOnly (HMAC-SHA256) com rate-limit contra força bruta, removendo senhas padrão do código do frontend e protegendo todas as rotas administrativas (/api/asaas/*, SMTP, Evolution e Alertas).',
+      'Whitelist estrita de endpoints Asaas no backend e cabeçalhos HTTP de segurança (Referrer-Policy: no-referrer, X-Content-Type-Options: nosniff, X-Frame-Options: SAMEORIGIN) adicionados ao Nginx.'
+    ]
+  },
+  {
     version: '1.10.0',
     date: '06/12/2026',
     title: 'Correção Receitas Extras, Botão no Financeiro e Gestão de Categorias Financeiras',

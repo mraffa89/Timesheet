@@ -423,8 +423,6 @@ export default function InvoiceView({ entries, clients, companyInfo = {}, emailS
     setIsGeneratingAsaas(true);
 
     try {
-      const storedToken = localStorage.getItem('raffa_asaas_token') || '';
-      const storedEnv = localStorage.getItem('raffa_asaas_env') || 'sandbox';
       const effectiveDueDate = customDueDate || getDefaultDueDateForMonth(selectedMonth);
 
       // Validação amigável de data no passado para evitar rejeição pela API do Asaas
@@ -442,9 +440,7 @@ export default function InvoiceView({ entries, clients, companyInfo = {}, emailS
         financials,
         selectedMonth,
         dueDate: effectiveDueDate,
-        billingType: 'BOLETO', // Emite diretamente como Boleto Bancário com PIX (sem 'perguntar ao cliente')
-        apiKey: storedToken,
-        environment: storedEnv
+        billingType: 'BOLETO' // Emite diretamente como Boleto Bancário com PIX (sem 'perguntar ao cliente')
       });
 
       // Salva no estado e no localStorage
@@ -509,8 +505,6 @@ export default function InvoiceView({ entries, clients, companyInfo = {}, emailS
     if (!asaasBilling?.billingId || !client) return;
     setIsSchedulingNfe(true);
     try {
-      const storedToken = localStorage.getItem('raffa_asaas_token') || '';
-      const storedEnv = localStorage.getItem('raffa_asaas_env') || 'sandbox';
       const effectiveDueDate = asaasBilling.dueDate || customDueDate || getDefaultDueDateForMonth(selectedMonth);
 
       const nfeRes = await scheduleAsaasInvoiceForPayment({
@@ -518,9 +512,7 @@ export default function InvoiceView({ entries, clients, companyInfo = {}, emailS
         amount: financials?.totalAmount || 0,
         period: selectedMonth,
         dueDate: effectiveDueDate,
-        client,
-        apiKey: storedToken,
-        environment: storedEnv
+        client
       });
 
       if (nfeRes.success) {

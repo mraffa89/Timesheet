@@ -1,22 +1,414 @@
 import http from 'http';
+import crypto from 'crypto';
 import nodemailer from 'nodemailer';
 import { createClient } from '@supabase/supabase-js';
 
 const PORT = process.env.SMTP_SERVER_PORT || 3001;
+const BACKEND_USER_AGENT = 'MatheusRaffa-Timesheet-Backend/1.11.0 (Node.js)';
+const ADMIN_COOKIE_NAME = 'raffa_admin_session';
+const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 dias
 
 const DEFAULT_SUPABASE_URL = 'https://lvxluxcinohxnzddzhhh.supabase.co';
 const DEFAULT_SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imx2eGx1eGNpbm9oeG56ZGR6aGhoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzU1NjYyMzIsImV4cCI6MjA5MTE0MjIzMn0.RnVdwMEaOmpZcPSGUqZCOC9yTt1QyKAq70QkIeUYaVQ';
 
 function getServerSupabase() {
   const url = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim();
-  const key = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY).trim();
+  const key = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    DEFAULT_SUPABASE_ANON_KEY
+  ).trim();
   return createClient(url, key);
 }
 
-function setCors(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, apikey, x-api-key');
+// ═══════════════════════════════════════════════════════════════
+// Segurança: Sessão Admin HttpOnly (HMAC-SHA256) + Cofre AES-256-GCM
+// ═══════════════════════════════════════════════════════════════
+
+function getDerivedKey(purpose) {
+  const baseSecret = (
+    process.env.SESSION_SECRET ||
+    process.env.VAULT_SECRET ||
+    `${process.env.SUPABASE_SERVICE_ROLE_KEY || DEFAULT_SUPABASE_ANON_KEY}|${DEFAULT_SUPABASE_URL}`
+  ).trim();
+  return crypto.createHash('sha256').update(`${purpose}:${baseSecret}`).digest();
+}
+
+export function encryptSecret(plaintext) {
+  const plain = String(plaintext || '').trim();
+  if (!plain) return '';
+  const key = getDerivedKey('raffa-vault-aes256gcm-v1');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+export function decryptSecret(stored) {
+  const raw = String(stored || '').trim();
+  if (!raw) return '';
+  if (!raw.startsWith('enc:v1:')) return raw;
+  try {
+    const parts = raw.split(':');
+    if (parts.length !== 5) return '';
+    const [, , ivHex, tagHex, dataHex] = parts;
+    const key = getDerivedKey('raffa-vault-aes256gcm-v1');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    const decrypted = Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]);
+    return decrypted.toString('utf8').trim();
+  } catch (err) {
+    console.error('[Vault] Falha ao descriptografar segredo:', err.message);
+    return '';
+  }
+}
+
+export function maskSecretToken(token) {
+  const t = String(token || '').trim();
+  if (!t) return '';
+  if (t.length <= 10) return '••••••••';
+  return `${t.slice(0, 6)}••••••••••${t.slice(-4)}`;
+}
+
+function timingSafeEqualsStr(a, b) {
+  const hashA = crypto.createHash('sha256').update(String(a || '')).digest();
+  const hashB = crypto.createHash('sha256').update(String(b || '')).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function parseCookies(req) {
+  const header = req.headers?.cookie || '';
+  const map = {};
+  header.split(';').forEach(pair => {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) return;
+    const k = pair.slice(0, idx).trim();
+    const v = pair.slice(idx + 1).trim();
+    try {
+      map[k] = decodeURIComponent(v);
+    } catch (_) {
+      map[k] = v;
+    }
+  });
+  return map;
+}
+
+function signAdminSession(email) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = {
+    email: String(email || '').trim().toLowerCase(),
+    role: 'Administrador',
+    iat: nowSec,
+    exp: nowSec + SESSION_TTL_SECONDS
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getDerivedKey('raffa-admin-session-v1'))
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+function verifyAdminSessionToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [payloadB64, sigB64] = token.split('.');
+  if (!payloadB64 || !sigB64) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', getDerivedKey('raffa-admin-session-v1'))
+    .update(payloadB64)
+    .digest('base64url');
+  const bufA = Buffer.from(sigB64);
+  const bufB = Buffer.from(expectedSig);
+  if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (!parsed || parsed.role !== 'Administrador') return null;
+    if (!parsed.exp || parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function getAdminSessionFromReq(req) {
+  const cookies = parseCookies(req);
+  const token = cookies[ADMIN_COOKIE_NAME];
+  return verifyAdminSessionToken(token);
+}
+
+function requireAdminSession(req) {
+  const session = getAdminSessionFromReq(req);
+  if (!session) {
+    const err = new Error('Sessão de administrador não autenticada ou expirada. Faça login novamente.');
+    err.statusCode = 401;
+    throw err;
+  }
+  return session;
+}
+
+function buildSessionCookie(req, tokenValue, maxAgeSeconds) {
+  const isHttps =
+    req.headers?.['x-forwarded-proto'] === 'https' ||
+    Boolean(req.socket?.encrypted);
+  const parts = [
+    `${ADMIN_COOKIE_NAME}=${encodeURIComponent(tokenValue || '')}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    `Max-Age=${maxAgeSeconds}`
+  ];
+  if (isHttps) parts.push('Secure');
+  return parts.join('; ');
+}
+
+// Rate limiter em memória para proteger /api/auth/login contra força bruta
+const loginAttemptsMap = new Map();
+function checkLoginRateLimit(ip) {
+  const now = Date.now();
+  const windowMs = 15 * 60 * 1000;
+  const entry = loginAttemptsMap.get(ip) || { count: 0, resetAt: now + windowMs };
+  if (now > entry.resetAt) {
+    entry.count = 0;
+    entry.resetAt = now + windowMs;
+  }
+  if (entry.count >= 12) {
+    const err = new Error('Muitas tentativas de login. Aguarde alguns minutos antes de tentar novamente.');
+    err.statusCode = 429;
+    throw err;
+  }
+  return entry;
+}
+
+function recordFailedLogin(ip) {
+  const now = Date.now();
+  const windowMs = 15 * 60 * 1000;
+  const entry = loginAttemptsMap.get(ip) || { count: 0, resetAt: now + windowMs };
+  if (now > entry.resetAt) {
+    entry.count = 1;
+    entry.resetAt = now + windowMs;
+  } else {
+    entry.count += 1;
+  }
+  loginAttemptsMap.set(ip, entry);
+}
+
+function clearFailedLogins(ip) {
+  loginAttemptsMap.delete(ip);
+}
+
+async function getServerSettingsMap(keys) {
+  const db = getServerSupabase();
+  const { data, error } = await db
+    .from('system_settings')
+    .select('key, value')
+    .in('key', keys);
+  if (error) {
+    throw new Error(`Erro ao ler configurações no servidor: ${error.message}`);
+  }
+  const map = {};
+  (data || []).forEach(r => { map[r.key] = r.value; });
+  return map;
+}
+
+/**
+ * Resolve credenciais do Asaas exclusivamente no servidor (Backend-Only):
+ * 1. Variável de ambiente ASAAS_API_KEY (máxima segurança recomendada)
+ * 2. Cofre criptografado AES-256-GCM (raffa_asaas_token_enc_v1)
+ * 3. Migração transparente única de raffa_asaas_token legado -> criptografa e apaga o texto puro
+ */
+export async function resolveAsaasConfigOnServer() {
+  const envToken = String(process.env.ASAAS_API_KEY || '').trim();
+  const envModeOverride = String(process.env.ASAAS_ENV || '').trim().toLowerCase();
+
+  let cloudSettings = {};
+  try {
+    cloudSettings = await getServerSettingsMap([
+      'raffa_asaas_token_enc_v1',
+      'raffa_asaas_token',
+      'raffa_asaas_env'
+    ]);
+  } catch (err) {
+    if (!envToken) throw err;
+  }
+
+  const resolvedEnv = (
+    envModeOverride === 'production' || envModeOverride === 'sandbox'
+      ? envModeOverride
+      : (String(cloudSettings.raffa_asaas_env || 'production').trim().toLowerCase() === 'sandbox' ? 'sandbox' : 'production')
+  );
+
+  if (envToken) {
+    // Se houver chave em texto puro legada no banco, apaga automaticamente por segurança
+    if (cloudSettings.raffa_asaas_token) {
+      try {
+        const db = getServerSupabase();
+        await db.from('system_settings').delete().eq('key', 'raffa_asaas_token');
+      } catch (_) {}
+    }
+    return {
+      token: envToken,
+      env: resolvedEnv,
+      source: 'env'
+    };
+  }
+
+  const encToken = String(cloudSettings.raffa_asaas_token_enc_v1 || '').trim();
+  if (encToken) {
+    const decrypted = decryptSecret(encToken);
+    if (decrypted) {
+      // Remove eventual resquício legado em texto puro
+      if (cloudSettings.raffa_asaas_token) {
+        try {
+          const db = getServerSupabase();
+          await db.from('system_settings').delete().eq('key', 'raffa_asaas_token');
+        } catch (_) {}
+      }
+      return {
+        token: decrypted,
+        env: resolvedEnv,
+        source: 'vault'
+      };
+    }
+  }
+
+  // Migração automática única do token legado para o cofre AES-256-GCM (e limpeza do texto puro)
+  const legacyPlain = String(cloudSettings.raffa_asaas_token || '').trim();
+  if (legacyPlain) {
+    try {
+      const db = getServerSupabase();
+      const encrypted = encryptSecret(legacyPlain);
+      await db.from('system_settings').upsert([
+        { key: 'raffa_asaas_token_enc_v1', value: encrypted, updated_at: new Date().toISOString() }
+      ], { onConflict: 'key' });
+      await db.from('system_settings').delete().eq('key', 'raffa_asaas_token');
+      console.log('[Asaas Security] Token legado migrado automaticamente para o cofre criptografado AES-256-GCM.');
+    } catch (migErr) {
+      console.warn('[Asaas Security] Aviso na migração automática do token:', migErr.message);
+    }
+    return {
+      token: legacyPlain,
+      env: resolvedEnv,
+      source: 'vault'
+    };
+  }
+
+  return {
+    token: '',
+    env: resolvedEnv,
+    source: 'none'
+  };
+}
+
+// Whitelist estrita de rotas da API Asaas v3 usadas pelo sistema
+const ALLOWED_ASAAS_PREFIXES = [
+  '/customers',
+  '/payments',
+  '/subscriptions',
+  '/invoices',
+  '/fiscalInfo',
+  '/transfers',
+  '/finance'
+];
+
+function isAllowedAsaasSubpath(subpath) {
+  if (!subpath || typeof subpath !== 'string') return false;
+  if (!subpath.startsWith('/')) return false;
+  if (subpath.includes('..') || subpath.includes('//') || subpath.includes('@') || subpath.includes('\\')) return false;
+  const pathOnly = subpath.split('?')[0];
+  return ALLOWED_ASAAS_PREFIXES.some(prefix => pathOnly === prefix || pathOnly.startsWith(`${prefix}/`));
+}
+
+function readRawBodyBuffer(req, maxBytes = 26214400) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', chunk => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        const err = new Error('Tamanho da requisição excedeu o limite máximo permitido.');
+        err.statusCode = 413;
+        req.destroy();
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function handleAsaasBackendProxy(req, res, fullUrl) {
+  requireAdminSession(req);
+
+  const subpath = fullUrl.slice('/api/asaas/proxy'.length) || '/';
+  if (!isAllowedAsaasSubpath(subpath)) {
+    res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ errors: [{ description: 'Endpoint Asaas não permitido pela política de segurança do backend.' }] }));
+    return;
+  }
+
+  const allowedMethods = ['GET', 'POST', 'PUT', 'DELETE'];
+  const method = String(req.method || 'GET').toUpperCase();
+  if (!allowedMethods.includes(method)) {
+    res.writeHead(405, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ errors: [{ description: 'Método HTTP não permitido.' }] }));
+    return;
+  }
+
+  const { token, env } = await resolveAsaasConfigOnServer();
+  if (!token) {
+    res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ errors: [{ description: 'Chave de API do Asaas não configurada no servidor. Acesse Configurações → Integração com o Asaas.' }] }));
+    return;
+  }
+
+  const asaasBase = env === 'production' ? 'https://api.asaas.com/v3' : 'https://sandbox.asaas.com/v3';
+  const targetUrl = `${asaasBase}${subpath}`;
+
+  // Headers ESTRITAMENTE server-to-server (ZERO Referer, ZERO Origin, ZERO User-Agent de browser!)
+  const upstreamHeaders = {
+    access_token: token,
+    Accept: 'application/json',
+    'User-Agent': BACKEND_USER_AGENT
+  };
+
+  let bodyBuffer = undefined;
+  if (method !== 'GET' && method !== 'HEAD') {
+    const incomingContentType = String(req.headers['content-type'] || '').trim();
+    bodyBuffer = await readRawBodyBuffer(req, 26214400);
+    if (incomingContentType.toLowerCase().startsWith('multipart/form-data')) {
+      upstreamHeaders['Content-Type'] = incomingContentType;
+    } else if (bodyBuffer.length > 0) {
+      upstreamHeaders['Content-Type'] = 'application/json';
+    }
+  }
+
+  const upstreamRes = await fetch(targetUrl, {
+    method,
+    headers: upstreamHeaders,
+    body: bodyBuffer && bodyBuffer.length > 0 ? bodyBuffer : undefined
+  });
+
+  const responseText = await upstreamRes.text();
+  const resContentType = upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8';
+  res.writeHead(upstreamRes.status, {
+    'Content-Type': resContentType,
+    'Cache-Control': 'no-store'
+  });
+  res.end(responseText);
+}
+
+function setCors(res, { allowWildcard = false } = {}) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (allowWildcard) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, apikey, x-api-key');
+  }
 }
 
 export function sanitizeWhatsAppNumber(rawPhone) {
@@ -674,19 +1066,23 @@ export async function runFinancialWhatsAppAlerts({ force = false } = {}) {
     return { success: true, skipped: true, reason: 'Alertas automáticos de WhatsApp desativados.' };
   }
 
-  const asaasToken = String(settings.raffa_asaas_token || '').trim();
-  const asaasEnv = String(settings.raffa_asaas_env || 'production').trim();
+  const { token: asaasToken, env: asaasEnv } = await resolveAsaasConfigOnServer();
   const evoUrl = String(settings.raffa_evolution_api_url || '').trim();
   const evoInstance = String(settings.raffa_evolution_instance || '').trim();
   const evoKey = String(settings.raffa_evolution_api_key || '').trim();
   const targetPhone = String(config.phone || settings.raffa_company_info?.phone || '').trim();
 
-  if (!asaasToken) throw new Error('Token do Asaas não encontrado na nuvem (Supabase).');
+  if (!asaasToken) throw new Error('Token do Asaas não configurado no servidor (Backend).');
   if (!evoUrl || !evoInstance || !evoKey) throw new Error('Evolution API (WhatsApp) não configurada na nuvem (Configurações).');
   if (!targetPhone) throw new Error('Número de WhatsApp destino não informado nos Alertas Financeiros.');
 
   const asaasBase = asaasEnv === 'production' ? 'https://api.asaas.com/v3' : 'https://sandbox.asaas.com/v3';
-  const asaasHeaders = { access_token: asaasToken, 'Content-Type': 'application/json' };
+  const asaasHeaders = {
+    access_token: asaasToken,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    'User-Agent': BACKEND_USER_AGENT
+  };
 
   const [custRes, overdueRes, activeSubsRes, expiredSubsRes] = await Promise.all([
     fetch(`${asaasBase}/customers?limit=100`, { headers: asaasHeaders }),
@@ -848,8 +1244,11 @@ export async function runFinancialWhatsAppAlerts({ force = false } = {}) {
   };
 }
 
-const server = http.createServer(async (req, res) => {
-  setCors(res);
+export async function handleApiRequest(req, res) {
+  const fullUrl = req.url || '/';
+  const cleanUrl = fullUrl.split('?')[0];
+  const isExternalWebhook = cleanUrl === '/api/fiscal/iss-rates';
+  setCors(res, { allowWildcard: isExternalWebhook });
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -857,14 +1256,248 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const cleanUrl = (req.url || '').split('?')[0];
-
+  // Healthcheck
   if (req.method === 'GET' && cleanUrl === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', service: 'smtp-and-evolution-server' }));
+    res.end(JSON.stringify({ status: 'ok', service: 'timesheet-secure-backend' }));
     return;
   }
 
+  // ═══════════════════════════════════════════════════════════════
+  // 1. Autenticação do Administrador (Cookie HttpOnly HMAC-SHA256)
+  // ═══════════════════════════════════════════════════════════════
+  if (req.method === 'GET' && cleanUrl === '/api/auth/me') {
+    const session = getAdminSessionFromReq(req);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (session) {
+      res.end(JSON.stringify({ authenticated: true, email: session.email, role: session.role }));
+    } else {
+      res.end(JSON.stringify({ authenticated: false }));
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && cleanUrl === '/api/auth/logout') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Set-Cookie': buildSessionCookie(req, '', 0)
+    });
+    res.end(JSON.stringify({ success: true }));
+    return;
+  }
+
+  if (req.method === 'POST' && cleanUrl === '/api/auth/login') {
+    try {
+      const clientIp = String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
+      checkLoginRateLimit(clientIp);
+      const rawBuf = await readRawBodyBuffer(req, 65536);
+      const payload = JSON.parse(rawBuf.toString('utf8') || '{}');
+      const inputEmail = String(payload.email || '').trim().toLowerCase();
+      const inputPass = String(payload.password || '').trim();
+
+      if (!inputEmail || !inputPass) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ authenticated: false, error: 'E-mail e senha são obrigatórios.' }));
+        return;
+      }
+
+      let storedEmail = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+      let storedPass = String(process.env.ADMIN_PASSWORD || '').trim();
+
+      if (!storedEmail || !storedPass) {
+        const dbSettings = await getServerSettingsMap(['raffa_auth_email', 'raffa_auth_pass', 'raffa_auth_pass_enc_v1']);
+        storedEmail = storedEmail || String(dbSettings.raffa_auth_email || 'contato@matheusraffa.com.br').trim().toLowerCase();
+        const encPass = dbSettings.raffa_auth_pass_enc_v1 ? decryptSecret(dbSettings.raffa_auth_pass_enc_v1) : '';
+        storedPass = storedPass || encPass || String(dbSettings.raffa_auth_pass || 'admin123').trim();
+
+        // Migra senha legada em texto puro para cofre criptografado automaticamente
+        if (!encPass && dbSettings.raffa_auth_pass) {
+          try {
+            const db = getServerSupabase();
+            await db.from('system_settings').upsert([
+              { key: 'raffa_auth_pass_enc_v1', value: encryptSecret(dbSettings.raffa_auth_pass), updated_at: new Date().toISOString() }
+            ], { onConflict: 'key' });
+            await db.from('system_settings').delete().eq('key', 'raffa_auth_pass');
+          } catch (_) {}
+        }
+      }
+
+      const emailMatches =
+        inputEmail === storedEmail ||
+        inputEmail === storedEmail.split('@')[0];
+      const passMatches = timingSafeEqualsStr(inputPass, storedPass);
+
+      if (!emailMatches || !passMatches) {
+        recordFailedLogin(clientIp);
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ authenticated: false, error: 'Credenciais inválidas.' }));
+        return;
+      }
+
+      clearFailedLogins(clientIp);
+      const token = signAdminSession(storedEmail);
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Set-Cookie': buildSessionCookie(req, token, SESSION_TTL_SECONDS)
+      });
+      res.end(JSON.stringify({
+        authenticated: true,
+        user: {
+          email: storedEmail,
+          role: 'Administrador'
+        }
+      }));
+      return;
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ authenticated: false, error: err.message || 'Erro ao autenticar.' }));
+      return;
+    }
+  }
+
+  if (req.method === 'POST' && cleanUrl === '/api/auth/credentials') {
+    try {
+      requireAdminSession(req);
+      const rawBuf = await readRawBodyBuffer(req, 65536);
+      const payload = JSON.parse(rawBuf.toString('utf8') || '{}');
+      const newEmail = String(payload.email || '').trim().toLowerCase();
+      const newPass = String(payload.password || '').trim();
+      if (!newEmail || !newPass || newPass.length < 6) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Informe um e-mail válido e uma senha com pelo menos 6 caracteres.' }));
+        return;
+      }
+      const db = getServerSupabase();
+      const nowIso = new Date().toISOString();
+      await db.from('system_settings').upsert([
+        { key: 'raffa_auth_email', value: newEmail, updated_at: nowIso },
+        { key: 'raffa_auth_pass_enc_v1', value: encryptSecret(newPass), updated_at: nowIso }
+      ], { onConflict: 'key' });
+      await db.from('system_settings').delete().eq('key', 'raffa_auth_pass');
+
+      const refreshedToken = signAdminSession(newEmail);
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Set-Cookie': buildSessionCookie(req, refreshedToken, SESSION_TTL_SECONDS)
+      });
+      res.end(JSON.stringify({ success: true, email: newEmail }));
+      return;
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao atualizar credenciais.' }));
+      return;
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // 2. Asaas Backend-Only: Configuração Segura & Proxy Encapsulado
+  // ═══════════════════════════════════════════════════════════════
+  if (req.method === 'GET' && cleanUrl === '/api/asaas/config') {
+    try {
+      requireAdminSession(req);
+      const cfg = await resolveAsaasConfigOnServer();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        configured: Boolean(cfg.token),
+        env: cfg.env,
+        source: cfg.source,
+        maskedToken: maskSecretToken(cfg.token)
+      }));
+      return;
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao consultar configuração do Asaas.' }));
+      return;
+    }
+  }
+
+  if (req.method === 'POST' && cleanUrl === '/api/asaas/config') {
+    try {
+      requireAdminSession(req);
+      const rawBuf = await readRawBodyBuffer(req, 65536);
+      const payload = JSON.parse(rawBuf.toString('utf8') || '{}');
+      const incomingToken = String(payload.token || '').trim();
+      const incomingEnv = String(payload.env || '').trim().toLowerCase() === 'sandbox' ? 'sandbox' : 'production';
+
+      const currentCfg = await resolveAsaasConfigOnServer();
+      const effectiveToken = incomingToken || currentCfg.token;
+      if (!effectiveToken) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Informe uma Chave de API do Asaas válida.' }));
+        return;
+      }
+
+      // Valida a chave direto pelo backend antes de salvar
+      const asaasBase = incomingEnv === 'production' ? 'https://api.asaas.com/v3' : 'https://sandbox.asaas.com/v3';
+      const testRes = await fetch(`${asaasBase}/customers?limit=1`, {
+        method: 'GET',
+        headers: {
+          access_token: effectiveToken,
+          Accept: 'application/json',
+          'User-Agent': BACKEND_USER_AGENT
+        }
+      });
+      if (!testRes.ok) {
+        let errDetail = `HTTP ${testRes.status}`;
+        try {
+          const j = await testRes.json();
+          if (j.errors?.[0]?.description) errDetail = j.errors[0].description;
+        } catch (_) {}
+        res.writeHead(testRes.status === 401 ? 401 : 400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: false,
+          error: testRes.status === 401
+            ? 'Chave de API do Asaas inválida ou não autorizada para este ambiente (Produção/Sandbox).'
+            : `Falha ao validar no Asaas: ${errDetail}`
+        }));
+        return;
+      }
+
+      const db = getServerSupabase();
+      const nowIso = new Date().toISOString();
+      const rows = [{ key: 'raffa_asaas_env', value: incomingEnv, updated_at: nowIso }];
+      if (incomingToken && currentCfg.source !== 'env') {
+        rows.push({ key: 'raffa_asaas_token_enc_v1', value: encryptSecret(incomingToken), updated_at: nowIso });
+      }
+      await db.from('system_settings').upsert(rows, { onConflict: 'key' });
+      // Garante que nenhuma cópia em texto puro permaneça em system_settings
+      await db.from('system_settings').delete().eq('key', 'raffa_asaas_token');
+
+      const updated = await resolveAsaasConfigOnServer();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        configured: Boolean(updated.token),
+        env: updated.env,
+        source: updated.source,
+        maskedToken: maskSecretToken(updated.token),
+        message: updated.source === 'env'
+          ? 'Conexão validada! A chave está protegida via variável de ambiente ASAAS_API_KEY no servidor.'
+          : 'Chave validada e salva com criptografia AES-256-GCM exclusivamente no backend!'
+      }));
+      return;
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao salvar configuração do Asaas.' }));
+      return;
+    }
+  }
+
+  if (cleanUrl.startsWith('/api/asaas/proxy/') || cleanUrl === '/api/asaas/proxy') {
+    try {
+      await handleAsaasBackendProxy(req, res, fullUrl);
+    } catch (err) {
+      console.error('[Asaas Backend Proxy] Erro:', err.message);
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ errors: [{ description: err.message || 'Erro interno ao comunicar com o Asaas.' }] }));
+    }
+    return;
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // 3. Fiscal (IPCA BCB + Webhook ISS externo com x-api-key)
+  // ═══════════════════════════════════════════════════════════════
   if (req.method === 'GET' && cleanUrl === '/api/fiscal/ipca-12m') {
     try {
       const result = await fetchLatestIpca12mFromBcb();
@@ -899,81 +1532,76 @@ const server = http.createServer(async (req, res) => {
   ];
 
   if (req.method === 'POST' && allowedPostEndpoints.includes(cleanUrl)) {
-    let rawBody = '';
-    req.on('data', chunk => {
-      rawBody += chunk;
-      // Previne overflow de memória (máximo 25MB para suportar anexos PDF)
-      if (rawBody.length > 26214400) {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, error: 'Tamanho da requisição excedeu o limite máximo (25MB).' }));
-        req.destroy();
+    try {
+      // Todas as rotas administrativas exigem sessão Admin (exceto webhook fiscal que usa x-api-key)
+      if (cleanUrl !== '/api/fiscal/iss-rates') {
+        requireAdminSession(req);
       }
-    });
 
-    req.on('end', async () => {
-      try {
-        const payload = JSON.parse(rawBody || '{}');
+      const rawBuf = await readRawBodyBuffer(req, 26214400);
+      const payload = JSON.parse(rawBuf.toString('utf8') || '{}');
 
-        if (cleanUrl === '/api/test-smtp') {
-          const result = await verifySmtp(payload);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(result));
-          return;
-        }
+      if (cleanUrl === '/api/test-smtp') {
+        const result = await verifySmtp(payload);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+        return;
+      }
 
-        if (cleanUrl === '/api/send-email') {
-          const result = await sendMail(payload);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ 
-            success: true, 
-            messageId: result.messageId,
-            message: 'E-mail enviado diretamente via SMTP com o relatório em PDF anexo!' 
-          }));
-          return;
-        }
-
-        if (cleanUrl === '/api/evolution/test-connection') {
-          const result = await verifyEvolutionConnection(payload);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(result));
-          return;
-        }
-
-        if (cleanUrl === '/api/evolution/send-message') {
-          const result = await sendEvolutionWhatsAppMessage(payload);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(result));
-          return;
-        }
-
-        if (cleanUrl === '/api/fiscal/iss-rates') {
-          const result = await updateFiscalIssRates(req, payload);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(result));
-          return;
-        }
-
-        if (cleanUrl === '/api/fiscal/run-whatsapp-alerts') {
-          const result = await runFinancialWhatsAppAlerts({ force: Boolean(payload.force) });
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(result));
-          return;
-        }
-      } catch (err) {
-        console.error(`Erro ao processar ${cleanUrl}:`, err.message);
-        res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ 
-          success: false, 
-          error: err.message || 'Erro interno no servidor ao processar requisição.' 
+      if (cleanUrl === '/api/send-email') {
+        const result = await sendMail(payload);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: true,
+          messageId: result.messageId,
+          message: 'E-mail enviado diretamente via SMTP com o relatório em PDF anexo!'
         }));
+        return;
       }
-    });
+
+      if (cleanUrl === '/api/evolution/test-connection') {
+        const result = await verifyEvolutionConnection(payload);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+        return;
+      }
+
+      if (cleanUrl === '/api/evolution/send-message') {
+        const result = await sendEvolutionWhatsAppMessage(payload);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+        return;
+      }
+
+      if (cleanUrl === '/api/fiscal/iss-rates') {
+        const result = await updateFiscalIssRates(req, payload);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+        return;
+      }
+
+      if (cleanUrl === '/api/fiscal/run-whatsapp-alerts') {
+        const result = await runFinancialWhatsAppAlerts({ force: Boolean(payload.force) });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+        return;
+      }
+    } catch (err) {
+      console.error(`Erro ao processar ${cleanUrl}:`, err.message);
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: false,
+        error: err.message || 'Erro interno no servidor ao processar requisição.'
+      }));
+    }
     return;
   }
 
   res.writeHead(404, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ error: 'Rota não encontrada' }));
-});
+}
+
+const server = http.createServer(handleApiRequest);
 
 import { fileURLToPath } from 'url';
 

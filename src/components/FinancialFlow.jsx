@@ -252,6 +252,7 @@ export default function FinancialFlow({
   extraRevenues = [],
   revenueCategories = DEFAULT_REVENUE_CATEGORIES,
   expenseCategories = DEFAULT_EXPENSE_CATEGORIES,
+  asaasConfigured = false,
   onAddExtraRevenue,
   onUpdateExtraRevenue,
   onDeleteExtraRevenue,
@@ -365,7 +366,7 @@ export default function FinancialFlow({
   const [expEndMonth, setExpEndMonth] = useState('');
   const [expMonthsCount, setExpMonthsCount] = useState('3');
 
-  const hasAsaasToken = !!(localStorage.getItem('raffa_asaas_token') || '').trim();
+  const hasAsaasToken = Boolean(asaasConfigured);
   const excludedSubSet = useMemo(() => new Set(excludedProjectionSubs || []), [excludedProjectionSubs]);
   const cancelledSubSet = useMemo(() => new Set(cancelledSubs || []), [cancelledSubs]);
 
@@ -1181,6 +1182,7 @@ export default function FinancialFlow({
       await new Promise(r => setTimeout(r, 400));
       const res = await fetch('/api/fiscal/run-whatsapp-alerts', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ force: true })
       });
