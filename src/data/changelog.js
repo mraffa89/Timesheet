@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '2.2.0',
+    date: '07/12/2026',
+    title: 'Servidor MCP v2.2 (Read-Only Definitivo) — Lista Única Somente-Leitura, Competência Real e Paginação Completa',
+    changes: [
+      'Política definitiva somente-leitura para toda identidade (inclusive admin): lista permitida única de 25 ferramentas de consulta governando catálogo (tools/list), capacidades (get_capabilities) e execução (executeTool), bloqueando qualquer escrita, envio ou sincronização forçada via MCP sem afetar as ações da interface.',
+      'Substituição de sync_financial_sources por get_financial_sources_status, adição de consultas por ID (get_timesheet_entry, get_freelancer_task, get_planyway_import_result) e distinção explícita de sourceKind (persisted_record, reconstructed_calculation, pure_csv_analysis, history_unavailable).',
+      'Correção de competência real vs vencimento (com separação de registros sem competência confiável e opt-in includeEstimatedCompetence), validação de vigência de despesas recorrentes, resolução estritamente passiva de credenciais Asaas/MCP em leitura e paginação completa sem truncagem silenciosa.'
+    ]
+  },
+  {
     version: '2.1.0',
     date: '07/12/2026',
     title: 'Servidor MCP v2.1 — Correções da Auditoria Codex, Artefatos PDF/CSV, Escritas Seguras e Homologação QA',
