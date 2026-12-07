@@ -118,11 +118,27 @@ function parseCookies(req) {
   return map;
 }
 
-function signAdminSession(email) {
+const ALL_SYSTEM_TABS = ['dashboard', 'clients', 'timesheet', 'reports', 'financial', 'freelancers', 'settings'];
+
+function sanitizeAllowedTabs(tabs) {
+  if (!Array.isArray(tabs)) return ['dashboard'];
+  const valid = tabs.filter(t => ALL_SYSTEM_TABS.includes(t));
+  return valid.length > 0 ? Array.from(new Set(valid)) : ['dashboard'];
+}
+
+function signAdminSession(emailOrUser) {
   const nowSec = Math.floor(Date.now() / 1000);
+  const isObj = emailOrUser && typeof emailOrUser === 'object';
+  const role = isObj && emailOrUser.role ? emailOrUser.role : 'Administrador';
   const payload = {
-    email: String(email || '').trim().toLowerCase(),
-    role: 'Administrador',
+    id: isObj ? (emailOrUser.id || 'master-admin') : 'master-admin',
+    email: String(isObj ? emailOrUser.email : emailOrUser || '').trim().toLowerCase(),
+    name: isObj ? (emailOrUser.name || '') : '',
+    role,
+    isMaster: isObj ? Boolean(emailOrUser.isMaster) : true,
+    allowedTabs: role === 'Administrador'
+      ? [...ALL_SYSTEM_TABS]
+      : sanitizeAllowedTabs(isObj ? emailOrUser.allowedTabs : ALL_SYSTEM_TABS),
     iat: nowSec,
     exp: nowSec + SESSION_TTL_SECONDS
   };
@@ -147,8 +163,11 @@ function verifyAdminSessionToken(token) {
   if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
-    if (!parsed || parsed.role !== 'Administrador') return null;
+    if (!parsed || !['Administrador', 'Usuario'].includes(parsed.role)) return null;
     if (!parsed.exp || parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    if (!Array.isArray(parsed.allowedTabs)) {
+      parsed.allowedTabs = parsed.role === 'Administrador' ? [...ALL_SYSTEM_TABS] : ['dashboard'];
+    }
     return parsed;
   } catch (_) {
     return null;
@@ -161,14 +180,155 @@ export function getAdminSessionFromReq(req) {
   return verifyAdminSessionToken(token);
 }
 
-function requireAdminSession(req) {
+function requireAdminSession(req, requiredAnyTabs = null) {
   const session = getAdminSessionFromReq(req);
   if (!session) {
-    const err = new Error('Sessão de administrador não autenticada ou expirada. Faça login novamente.');
+    const err = new Error('Sessão não autenticada ou expirada. Faça login novamente.');
     err.statusCode = 401;
     throw err;
   }
+  if (requiredAnyTabs && Array.isArray(requiredAnyTabs) && session.role !== 'Administrador') {
+    const allowed = Array.isArray(session.allowedTabs) ? session.allowedTabs : [];
+    const hasPerm = requiredAnyTabs.some(t => allowed.includes(t));
+    if (!hasPerm) {
+      const err = new Error('Seu usuário não tem permissão para acessar este recurso.');
+      err.statusCode = 403;
+      throw err;
+    }
+  }
   return session;
+}
+
+async function getSystemUsersList() {
+  const map = await getServerSettingsMap(['raffa_system_users_v1']);
+  return Array.isArray(map.raffa_system_users_v1) ? map.raffa_system_users_v1 : [];
+}
+
+async function saveSystemUsersList(users) {
+  const db = getServerSupabase();
+  const { error } = await db.from('system_settings').upsert([
+    {
+      key: 'raffa_system_users_v1',
+      value: users,
+      updated_at: new Date().toISOString()
+    }
+  ], { onConflict: 'key' });
+  if (error) throw new Error(`Erro ao salvar usuários no banco: ${error.message}`);
+}
+
+function sanitizeUserForClient(u) {
+  return {
+    id: u.id,
+    name: u.name || '',
+    email: u.email || '',
+    role: u.role || 'Usuario',
+    allowedTabs: u.role === 'Administrador' ? [...ALL_SYSTEM_TABS] : sanitizeAllowedTabs(u.allowedTabs),
+    isActive: u.isActive !== false,
+    createdAt: u.createdAt || null,
+    updatedAt: u.updatedAt || null
+  };
+}
+
+let cachedIntegrationsStatus = null;
+let cachedIntegrationsAt = 0;
+
+async function checkIntegrationsStatus({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && cachedIntegrationsStatus && (now - cachedIntegrationsAt) < 45000) {
+    return cachedIntegrationsStatus;
+  }
+
+  const result = {
+    supabase: { status: 'disconnected', detail: 'Sem conexão' },
+    asaas: { status: 'disconnected', env: 'production', detail: 'Não configurado' },
+    evolution: { status: 'disconnected', detail: 'Não configurado' },
+    checkedAt: new Date().toISOString()
+  };
+
+  let settingsMap = {};
+  try {
+    const db = getServerSupabase();
+    const { data, error } = await db
+      .from('system_settings')
+      .select('key, value')
+      .in('key', ['raffa_evolution_api_url', 'raffa_evolution_instance', 'raffa_evolution_api_key']);
+    if (!error) {
+      result.supabase = { status: 'connected', detail: 'Conectado' };
+      (data || []).forEach(r => { settingsMap[r.key] = r.value; });
+    } else {
+      result.supabase = { status: 'disconnected', detail: error.message };
+    }
+  } catch (err) {
+    result.supabase = { status: 'disconnected', detail: err.message || 'Erro de conexão' };
+  }
+
+  // Asaas live check (via backend-only token)
+  try {
+    const asaasCfg = await resolveAsaasConfigOnServer();
+    result.asaas.env = asaasCfg.env;
+    if (!asaasCfg.token) {
+      result.asaas = { status: 'disconnected', env: asaasCfg.env, detail: 'Chave não configurada' };
+    } else {
+      const base = asaasCfg.env === 'production' ? 'https://api.asaas.com/v3' : 'https://sandbox.asaas.com/v3';
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 4500);
+      try {
+        const res = await fetch(`${base}/customers?limit=1`, {
+          method: 'GET',
+          headers: { access_token: asaasCfg.token, Accept: 'application/json', 'User-Agent': BACKEND_USER_AGENT },
+          signal: ctrl.signal
+        });
+        if (res.ok) {
+          result.asaas = { status: 'connected', env: asaasCfg.env, detail: asaasCfg.env === 'production' ? 'Produção OK' : 'Sandbox OK' };
+        } else if (res.status === 401 || res.status === 403) {
+          result.asaas = { status: 'disconnected', env: asaasCfg.env, detail: `Não autorizado (${res.status})` };
+        } else {
+          result.asaas = { status: 'connecting', env: asaasCfg.env, detail: `HTTP ${res.status}` };
+        }
+      } finally {
+        clearTimeout(t);
+      }
+    }
+  } catch (err) {
+    result.asaas = { status: 'connecting', env: result.asaas.env, detail: 'Instável / Timeout' };
+  }
+
+  // Evolution API live check
+  try {
+    const evoUrl = String(settingsMap.raffa_evolution_api_url || '').trim().replace(/\/+$/, '');
+    const evoInstance = String(settingsMap.raffa_evolution_instance || '').trim();
+    const evoKey = String(settingsMap.raffa_evolution_api_key || '').trim();
+    if (!evoUrl || !evoInstance || !evoKey) {
+      result.evolution = { status: 'disconnected', detail: 'Não configurado' };
+    } else {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 4500);
+      try {
+        const res = await fetch(`${evoUrl}/instance/connectionState/${encodeURIComponent(evoInstance)}`, {
+          method: 'GET',
+          headers: { apikey: evoKey, 'Content-Type': 'application/json' },
+          signal: ctrl.signal
+        });
+        const data = await res.json().catch(() => ({}));
+        const state = String(data?.instance?.state || data?.state || '').toLowerCase();
+        if (res.ok && (state === 'open' || state === 'connected')) {
+          result.evolution = { status: 'connected', detail: `Instância ${evoInstance} online` };
+        } else if (res.ok && state === 'connecting') {
+          result.evolution = { status: 'connecting', detail: 'Conectando / Aguardando QR' };
+        } else {
+          result.evolution = { status: 'disconnected', detail: state ? `Status: ${state}` : `HTTP ${res.status}` };
+        }
+      } finally {
+        clearTimeout(t);
+      }
+    }
+  } catch (err) {
+    result.evolution = { status: 'connecting', detail: 'Instável / Timeout' };
+  }
+
+  cachedIntegrationsStatus = result;
+  cachedIntegrationsAt = now;
+  return result;
 }
 
 function buildSessionCookie(req, tokenValue, maxAgeSeconds) {
@@ -374,7 +534,7 @@ function readRawBodyBuffer(req, maxBytes = 26214400) {
 }
 
 async function handleAsaasBackendProxy(req, res, fullUrl) {
-  requireAdminSession(req);
+  requireAdminSession(req, ['dashboard', 'clients', 'reports', 'financial', 'freelancers', 'settings']);
 
   const subpath = fullUrl.slice('/api/asaas/proxy'.length) || '/';
   if (!isAllowedAsaasSubpath(subpath)) {
@@ -1297,13 +1457,21 @@ export async function handleApiRequest(req, res) {
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // 1. Autenticação do Administrador (Cookie HttpOnly HMAC-SHA256)
+  // 1. Autenticação (Admin Mestre + Usuários do Sistema via Cookie HttpOnly)
   // ═══════════════════════════════════════════════════════════════
   if (req.method === 'GET' && cleanUrl === '/api/auth/me') {
     const session = getAdminSessionFromReq(req);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     if (session) {
-      res.end(JSON.stringify({ authenticated: true, email: session.email, role: session.role }));
+      res.end(JSON.stringify({
+        authenticated: true,
+        id: session.id || 'master-admin',
+        email: session.email,
+        name: session.name || '',
+        role: session.role,
+        isMaster: Boolean(session.isMaster),
+        allowedTabs: session.allowedTabs || [...ALL_SYSTEM_TABS]
+      }));
     } else {
       res.end(JSON.stringify({ authenticated: false }));
     }
@@ -1374,31 +1542,105 @@ export async function handleApiRequest(req, res) {
         inputEmail === storedEmail.split('@')[0];
       const passMatches = timingSafeEqualsStr(inputPass, storedPass);
 
-      if (!emailMatches || !passMatches) {
+      if (emailMatches && passMatches) {
+        clearFailedLogins(clientIp);
+        const masterUser = {
+          id: 'master-admin',
+          email: storedEmail,
+          name: 'Matheus Raffa',
+          role: 'Administrador',
+          isMaster: true,
+          allowedTabs: [...ALL_SYSTEM_TABS]
+        };
+        const token = signAdminSession(masterUser);
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Set-Cookie': buildSessionCookie(req, token, SESSION_TTL_SECONDS)
+        });
+        res.end(JSON.stringify({ authenticated: true, user: masterUser }));
+        return;
+      }
+
+      if (emailMatches && !passMatches) {
         recordFailedLogin(clientIp);
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           authenticated: false,
-          reason: emailMatches ? 'wrong_password' : 'not_admin',
-          error: emailMatches
-            ? 'A senha informada está incorreta para a conta de Administrador.'
-            : 'Credenciais inválidas.'
+          reason: 'wrong_password',
+          error: 'A senha informada está incorreta para a conta de Administrador.'
         }));
         return;
       }
 
-      clearFailedLogins(clientIp);
-      const token = signAdminSession(storedEmail);
-      res.writeHead(200, {
-        'Content-Type': 'application/json',
-        'Set-Cookie': buildSessionCookie(req, token, SESSION_TTL_SECONDS)
+      // 1b. Verifica usuários cadastrados em Gestão de Usuários (raffa_system_users_v1)
+      let systemUsers = [];
+      try {
+        systemUsers = await getSystemUsersList();
+      } catch (_) {}
+
+      const matchedUser = systemUsers.find(u => {
+        const ue = String(u.email || '').trim().toLowerCase();
+        return ue === inputEmail || (ue.includes('@') && ue.split('@')[0] === inputEmail);
       });
-      res.end(JSON.stringify({
-        authenticated: true,
-        user: {
-          email: storedEmail,
-          role: 'Administrador'
+
+      if (matchedUser) {
+        if (matchedUser.isActive === false) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            authenticated: false,
+            reason: 'inactive_user',
+            error: 'Este usuário está desativado. Solicite acesso ao administrador.'
+          }));
+          return;
         }
+        const passMeta = decryptSecretWithMeta(matchedUser.passwordEnc || '');
+        if (!passMeta.value || !timingSafeEqualsStr(inputPass, passMeta.value)) {
+          recordFailedLogin(clientIp);
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            authenticated: false,
+            reason: 'wrong_password',
+            error: 'A senha informada está incorreta para este usuário.'
+          }));
+          return;
+        }
+
+        // Rotação transparente de chave se necessário
+        if (passMeta.usedLegacyKey) {
+          try {
+            const rotated = systemUsers.map(u =>
+              u.id === matchedUser.id ? { ...u, passwordEnc: encryptSecret(passMeta.value) } : u
+            );
+            await saveSystemUsersList(rotated);
+          } catch (_) {}
+        }
+
+        clearFailedLogins(clientIp);
+        const sessionUser = {
+          id: matchedUser.id,
+          email: matchedUser.email,
+          name: matchedUser.name || matchedUser.email,
+          role: matchedUser.role === 'Administrador' ? 'Administrador' : 'Usuario',
+          isMaster: false,
+          allowedTabs: matchedUser.role === 'Administrador'
+            ? [...ALL_SYSTEM_TABS]
+            : sanitizeAllowedTabs(matchedUser.allowedTabs)
+        };
+        const token = signAdminSession(sessionUser);
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Set-Cookie': buildSessionCookie(req, token, SESSION_TTL_SECONDS)
+        });
+        res.end(JSON.stringify({ authenticated: true, user: sessionUser }));
+        return;
+      }
+
+      recordFailedLogin(clientIp);
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        authenticated: false,
+        reason: 'not_found',
+        error: 'Credenciais inválidas.'
       }));
       return;
     } catch (err) {
@@ -1406,6 +1648,160 @@ export async function handleApiRequest(req, res) {
       res.end(JSON.stringify({ authenticated: false, error: err.message || 'Erro ao autenticar.' }));
       return;
     }
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // 1c. Gestão de Usuários & Permissões (/api/users)
+  // ═══════════════════════════════════════════════════════════════
+  if (cleanUrl === '/api/users' && req.method === 'GET') {
+    try {
+      requireAdminSession(req, ['settings']);
+      const list = await getSystemUsersList();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, users: list.map(sanitizeUserForClient) }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao listar usuários.' }));
+    }
+    return;
+  }
+
+  if (cleanUrl === '/api/users' && req.method === 'POST') {
+    try {
+      requireAdminSession(req, ['settings']);
+      const rawBuf = await readRawBodyBuffer(req, 65536);
+      const payload = JSON.parse(rawBuf.toString('utf8') || '{}');
+      const name = String(payload.name || '').trim();
+      const email = String(payload.email || '').trim().toLowerCase();
+      const password = String(payload.password || '').trim();
+      const role = payload.role === 'Administrador' ? 'Administrador' : 'Usuario';
+      const allowedTabs = role === 'Administrador' ? [...ALL_SYSTEM_TABS] : sanitizeAllowedTabs(payload.allowedTabs);
+
+      if (!name || !email || !email.includes('@')) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Informe nome e um e-mail válido.' }));
+        return;
+      }
+      if (!password || password.length < 6) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'A senha deve ter pelo menos 6 caracteres.' }));
+        return;
+      }
+
+      const list = await getSystemUsersList();
+      if (list.some(u => String(u.email || '').toLowerCase() === email)) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Já existe um usuário cadastrado com este e-mail.' }));
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const newUser = {
+        id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        name,
+        email,
+        passwordEnc: encryptSecret(password),
+        role,
+        allowedTabs,
+        isActive: payload.isActive !== false,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+
+      const nextList = [...list, newUser];
+      await saveSystemUsersList(nextList);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, user: sanitizeUserForClient(newUser), users: nextList.map(sanitizeUserForClient) }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao criar usuário.' }));
+    }
+    return;
+  }
+
+  if (cleanUrl.startsWith('/api/users/') && (req.method === 'PUT' || req.method === 'DELETE')) {
+    try {
+      requireAdminSession(req, ['settings']);
+      const targetId = decodeURIComponent(cleanUrl.slice('/api/users/'.length));
+      const list = await getSystemUsersList();
+      const idx = list.findIndex(u => u.id === targetId);
+      if (idx === -1) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Usuário não encontrado.' }));
+        return;
+      }
+
+      if (req.method === 'DELETE') {
+        const nextList = list.filter(u => u.id !== targetId);
+        await saveSystemUsersList(nextList);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, users: nextList.map(sanitizeUserForClient) }));
+        return;
+      }
+
+      // PUT (editar usuário)
+      const rawBuf = await readRawBodyBuffer(req, 65536);
+      const payload = JSON.parse(rawBuf.toString('utf8') || '{}');
+      const current = list[idx];
+      const nextEmail = payload.email !== undefined ? String(payload.email).trim().toLowerCase() : current.email;
+      if (!nextEmail || !nextEmail.includes('@')) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Informe um e-mail válido.' }));
+        return;
+      }
+      if (list.some(u => u.id !== targetId && String(u.email || '').toLowerCase() === nextEmail)) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Já existe outro usuário com este e-mail.' }));
+        return;
+      }
+
+      const nextRole = payload.role === 'Administrador' ? 'Administrador' : (payload.role === 'Usuario' ? 'Usuario' : current.role);
+      const nextPass = String(payload.password || '').trim();
+      if (nextPass && nextPass.length < 6) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'A nova senha deve ter pelo menos 6 caracteres.' }));
+        return;
+      }
+
+      const updatedUser = {
+        ...current,
+        name: payload.name !== undefined ? String(payload.name).trim() : current.name,
+        email: nextEmail,
+        role: nextRole,
+        allowedTabs: nextRole === 'Administrador'
+          ? [...ALL_SYSTEM_TABS]
+          : (payload.allowedTabs !== undefined ? sanitizeAllowedTabs(payload.allowedTabs) : current.allowedTabs),
+        isActive: payload.isActive !== undefined ? Boolean(payload.isActive) : current.isActive,
+        passwordEnc: nextPass ? encryptSecret(nextPass) : current.passwordEnc,
+        updatedAt: new Date().toISOString()
+      };
+
+      const nextList = list.map((u, i) => (i === idx ? updatedUser : u));
+      await saveSystemUsersList(nextList);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, user: sanitizeUserForClient(updatedUser), users: nextList.map(sanitizeUserForClient) }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao atualizar usuário.' }));
+    }
+    return;
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // 1d. Status em tempo real das integrações externas (Supabase, Asaas, Evolution)
+  // ═══════════════════════════════════════════════════════════════
+  if (req.method === 'GET' && cleanUrl === '/api/integrations/status') {
+    try {
+      requireAdminSession(req);
+      const force = fullUrl.includes('force=true') || fullUrl.includes('force=1');
+      const statusData = await checkIntegrationsStatus({ force });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, ...statusData }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: err.message || 'Erro ao verificar integrações.' }));
+    }
+    return;
   }
 
   if (req.method === 'POST' && cleanUrl === '/api/auth/credentials') {

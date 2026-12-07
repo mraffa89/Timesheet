@@ -33,10 +33,13 @@ import {
   Send,
   Copy,
   Check,
-  Wallet
+  Wallet,
+  ChevronDown,
+  ChevronRight
 } from 'lucide-react';
 import Dashboard from './components/Dashboard';
 import { DEFAULT_REVENUE_CATEGORIES, DEFAULT_EXPENSE_CATEGORIES } from './components/ExtraRevenueModal';
+import UserManagementPanel from './components/UserManagementPanel';
 import ClientManager from './components/ClientManager';
 import TimesheetTable from './components/TimesheetTable';
 import InvoiceView from './components/InvoiceView';
@@ -169,6 +172,13 @@ function App() {
   const [authSuccessMessage, setAuthSuccessMessage] = useState(false);
 
   const [activeTab, setActiveTab] = useState('dashboard');
+  const [settingsSubTab, setSettingsSubTab] = useState('empresa'); // 'empresa' | 'usuarios' | 'categorias' | 'banco' | 'asaas' | 'mensageria'
+  const [integrationsStatus, setIntegrationsStatus] = useState({
+    supabase: { status: 'connecting', detail: 'Verificando...' },
+    asaas: { status: 'connecting', detail: 'Verificando...' },
+    evolution: { status: 'connecting', detail: 'Verificando...' }
+  });
+  const [isCheckingIntegrations, setIsCheckingIntegrations] = useState(false);
   const [clients, setClients] = useState([]);
   const [entries, setEntries] = useState([]);
   const [freelancers, setFreelancers] = useState([]);
@@ -843,7 +853,7 @@ function App() {
     }
   };
 
-  // Valida sessão HttpOnly do Administrador no backend e carrega status seguro do Asaas (sem expor token)
+  // Valida sessão HttpOnly no backend (Admin ou Usuário com permissões) e carrega status seguro das integrações
   const refreshAsaasServerStatus = async () => {
     try {
       const cfg = await getAsaasServerConfig();
@@ -857,12 +867,37 @@ function App() {
     } catch (_) {}
   };
 
+  const refreshIntegrationsStatus = async (force = false) => {
+    setIsCheckingIntegrations(true);
+    try {
+      const res = await fetch(`/api/integrations/status${force ? '?force=true' : ''}`, {
+        method: 'GET',
+        credentials: 'same-origin'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setIntegrationsStatus({
+          supabase: data.supabase || { status: isOnline ? 'connected' : 'disconnected', detail: '' },
+          asaas: data.asaas || { status: 'disconnected', detail: '' },
+          evolution: data.evolution || { status: 'disconnected', detail: '' }
+        });
+      }
+    } catch (_) {
+      setIntegrationsStatus(prev => ({
+        ...prev,
+        supabase: { status: isOnline ? 'connected' : 'disconnected', detail: isOnline ? 'Conectado' : 'Offline' }
+      }));
+    } finally {
+      setIsCheckingIntegrations(false);
+    }
+  };
+
   useEffect(() => {
     // Limpa imediatamente quaisquer chaves sensíveis legadas do localStorage
     localStorage.removeItem('raffa_asaas_token');
     localStorage.removeItem('raffa_auth_pass');
 
-    if (userSession?.role !== 'Administrador') return;
+    if (!userSession || userSession.role === 'Freelancer') return;
     let cancelled = false;
 
     fetch('/api/auth/me', { method: 'GET', credentials: 'same-origin' })
@@ -870,17 +905,51 @@ function App() {
       .then(data => {
         if (cancelled) return;
         if (!data.authenticated) {
-          // Sessão antiga (pré-v1.11.0) sem cookie HttpOnly no backend -> solicita novo login seguro
+          // Sessão antiga ou expirada sem cookie HttpOnly no backend -> solicita novo login seguro
           localStorage.removeItem('raffa_session_user');
           setUserSession(null);
           return;
         }
+        // Sincroniza permissões (allowedTabs) vindas do cookie assinado do servidor
+        if (Array.isArray(data.allowedTabs)) {
+          setUserSession(prev => {
+            if (!prev) return prev;
+            const next = {
+              ...prev,
+              id: data.id || prev.id,
+              email: data.email || prev.email,
+              name: data.name || prev.name,
+              role: data.role || prev.role,
+              isMaster: Boolean(data.isMaster),
+              allowedTabs: data.allowedTabs
+            };
+            try { localStorage.setItem('raffa_session_user', JSON.stringify(next)); } catch (_) {}
+            return next;
+          });
+        }
         refreshAsaasServerStatus();
+        refreshIntegrationsStatus(false);
       })
       .catch(() => {});
 
     return () => { cancelled = true; };
   }, [userSession?.role, userSession?.loggedAt]);
+
+  // Controle de permissão por tela: garante que o usuário só veja e acesse as abas liberadas
+  const canAccessTab = (tabId) => {
+    if (!userSession) return false;
+    if (userSession.role === 'Administrador') return true;
+    const allowed = Array.isArray(userSession.allowedTabs) ? userSession.allowedTabs : [];
+    return allowed.includes(tabId);
+  };
+
+  useEffect(() => {
+    if (!userSession || userSession.role === 'Freelancer') return;
+    if (!canAccessTab(activeTab)) {
+      const firstAllowed = (Array.isArray(userSession.allowedTabs) && userSession.allowedTabs[0]) || 'dashboard';
+      setActiveTab(firstAllowed);
+    }
+  }, [userSession, activeTab]);
 
   const handleSaveAsaasSettings = async () => {
     if (!asaasToken.trim() && !asaasServerInfo?.configured) {
@@ -1817,10 +1886,10 @@ function App() {
     <div className="flex w-full min-h-screen bg-gray-50 font-sans text-gray-800">
       
       {/* Sidebar Navigation */}
-      <nav className="no-print fixed top-0 left-0 z-50 flex flex-col w-[260px] h-screen bg-white border-r border-gray-200 p-6">
+      <nav className="no-print fixed top-0 left-0 z-50 flex flex-col w-[260px] h-screen bg-white border-r border-gray-200 p-5">
         
         {/* Logo Section with 3D Isometric Logo */}
-        <div className="flex items-center gap-3 mb-8 pl-1">
+        <div className="flex items-center gap-3 mb-6 pl-1">
           <img src="/logo.png" alt="Matheus Raffa" className="w-10 h-10 object-contain drop-shadow-xs" />
           <div>
             <h2 className="font-title text-base font-black text-gray-950 tracking-tight leading-none">Matheus Raffa</h2>
@@ -1828,138 +1897,175 @@ function App() {
           </div>
         </div>
 
-        {/* Sync Status Indicator */}
-        <div className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-semibold mb-6 ${
-          isOnline 
-            ? 'bg-green-50 border-green-100 text-green-700' 
-            : 'bg-amber-50 border-amber-100 text-amber-700'
-        }`}>
-          {isOnline ? <Cloud size={14} /> : <CloudOff size={14} />}
-          <span>{isOnline ? 'Online (Supabase)' : 'Modo Local (Offline)'}</span>
-        </div>
-
-        {/* Navigation Items */}
-        <ul className="flex flex-col gap-1 list-none flex-grow">
-          <li>
-            <button 
-              className={`flex items-center gap-3 w-full px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
-                activeTab === 'dashboard' 
-                  ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
-                  : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
-              }`}
-              onClick={() => setActiveTab('dashboard')}
-            >
-              <LayoutDashboard size={18} />
-              <span>Dashboard</span>
-            </button>
-          </li>
-          <li>
-            <button 
-              className={`flex items-center gap-3 w-full px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
-                activeTab === 'clients' 
-                  ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
-                  : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
-              }`}
-              onClick={() => setActiveTab('clients')}
-            >
-              <Users size={18} />
-              <span>Clientes</span>
-            </button>
-          </li>
-          <li>
-            <button 
-              className={`flex items-center gap-3 w-full px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
-                activeTab === 'timesheet' 
-                  ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
-                  : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
-              }`}
-              onClick={() => setActiveTab('timesheet')}
-            >
-              <Clock size={18} />
-              <span>Timesheet</span>
-            </button>
-          </li>
-          <li>
-            <button 
-              className={`flex items-center gap-3 w-full px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
-                activeTab === 'reports' 
-                  ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
-                  : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
-              }`}
-              onClick={() => setActiveTab('reports')}
-            >
-              <FileText size={18} />
-              <span>Relatórios / Faturas</span>
-            </button>
-          </li>
-          <li>
-            <button 
-              className={`flex items-center justify-between w-full px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
-                activeTab === 'financial' 
-                  ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
-                  : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
-              }`}
-              onClick={() => setActiveTab('financial')}
-            >
-              <span className="flex items-center gap-3">
-                <Wallet size={18} />
-                <span>Financeiro</span>
-              </span>
-              {renewalAlertCount > 0 && (
-                <span
-                  className={`text-[10px] font-black px-1.5 py-0.5 rounded-full ${
-                    activeTab === 'financial'
-                      ? 'bg-gray-950 text-yellow-400'
-                      : 'bg-amber-100 text-amber-900 border border-amber-300'
-                  }`}
-                  title={`${renewalAlertCount} assinatura(s) vencendo nos próximos 30 dias`}
-                >
-                  {renewalAlertCount}
+        {/* Navigation Items (com permissão por usuário e submenus expansíveis) */}
+        <ul className="flex flex-col gap-1 list-none flex-grow overflow-y-auto pr-0.5">
+          {canAccessTab('dashboard') && (
+            <li>
+              <button 
+                className={`flex items-center gap-3 w-full px-3.5 py-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                  activeTab === 'dashboard' 
+                    ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
+                    : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
+                }`}
+                onClick={() => setActiveTab('dashboard')}
+              >
+                <LayoutDashboard size={18} />
+                <span>Dashboard</span>
+              </button>
+            </li>
+          )}
+          {canAccessTab('clients') && (
+            <li>
+              <button 
+                className={`flex items-center gap-3 w-full px-3.5 py-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                  activeTab === 'clients' 
+                    ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
+                    : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
+                }`}
+                onClick={() => setActiveTab('clients')}
+              >
+                <Users size={18} />
+                <span>Clientes</span>
+              </button>
+            </li>
+          )}
+          {canAccessTab('timesheet') && (
+            <li>
+              <button 
+                className={`flex items-center gap-3 w-full px-3.5 py-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                  activeTab === 'timesheet' 
+                    ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
+                    : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
+                }`}
+                onClick={() => setActiveTab('timesheet')}
+              >
+                <Clock size={18} />
+                <span>Timesheet</span>
+              </button>
+            </li>
+          )}
+          {canAccessTab('reports') && (
+            <li>
+              <button 
+                className={`flex items-center gap-3 w-full px-3.5 py-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                  activeTab === 'reports' 
+                    ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
+                    : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
+                }`}
+                onClick={() => setActiveTab('reports')}
+              >
+                <FileText size={18} />
+                <span>Relatórios / Faturas</span>
+              </button>
+            </li>
+          )}
+          {canAccessTab('financial') && (
+            <li>
+              <button 
+                className={`flex items-center justify-between w-full px-3.5 py-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                  activeTab === 'financial' 
+                    ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
+                    : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
+                }`}
+                onClick={() => setActiveTab('financial')}
+              >
+                <span className="flex items-center gap-3">
+                  <Wallet size={18} />
+                  <span>Financeiro</span>
                 </span>
+                {renewalAlertCount > 0 && (
+                  <span
+                    className={`text-[10px] font-black px-1.5 py-0.5 rounded-full ${
+                      activeTab === 'financial'
+                        ? 'bg-gray-950 text-yellow-400'
+                        : 'bg-amber-100 text-amber-900 border border-amber-300'
+                    }`}
+                    title={`${renewalAlertCount} assinatura(s) vencendo nos próximos 30 dias`}
+                  >
+                    {renewalAlertCount}
+                  </span>
+                )}
+              </button>
+            </li>
+          )}
+          {canAccessTab('freelancers') && (
+            <li>
+              <button 
+                className={`flex items-center gap-3 w-full px-3.5 py-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                  activeTab === 'freelancers' 
+                    ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
+                    : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
+                }`}
+                onClick={() => setActiveTab('freelancers')}
+              >
+                <Briefcase size={18} />
+                <span>Prestadores</span>
+              </button>
+            </li>
+          )}
+          {canAccessTab('settings') && (
+            <li>
+              <button 
+                className={`flex items-center justify-between w-full px-3.5 py-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                  activeTab === 'settings' 
+                    ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
+                    : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
+                }`}
+                onClick={() => setActiveTab('settings')}
+              >
+                <span className="flex items-center gap-3">
+                  <SettingsIcon size={18} />
+                  <span>Configurações</span>
+                </span>
+                {activeTab === 'settings' ? <ChevronDown size={15} /> : <ChevronRight size={15} className="opacity-50" />}
+              </button>
+
+              {/* Submenu lateral de Configurações (evita rolagem longa) */}
+              {activeTab === 'settings' && (
+                <ul className="mt-1 ml-3 pl-3 border-l-2 border-yellow-300/80 flex flex-col gap-0.5 list-none">
+                  {[
+                    { id: 'empresa', label: 'Empresa & Geral' },
+                    { id: 'usuarios', label: 'Usuários & Permissões' },
+                    { id: 'categorias', label: 'Categorias' },
+                    { id: 'banco', label: 'Banco (Supabase)' },
+                    { id: 'asaas', label: 'Asaas & Fiscal' },
+                    { id: 'mensageria', label: 'E-mail & WhatsApp' }
+                  ].map(sub => (
+                    <li key={sub.id}>
+                      <button
+                        type="button"
+                        onClick={() => setSettingsSubTab(sub.id)}
+                        className={`w-full text-left px-2.5 py-1.5 rounded-md text-xs transition-colors cursor-pointer ${
+                          settingsSubTab === sub.id
+                            ? 'bg-yellow-50 text-gray-950 font-bold'
+                            : 'text-gray-500 hover:text-gray-900 hover:bg-gray-50 font-medium'
+                        }`}
+                      >
+                        {sub.label}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               )}
-            </button>
-          </li>
-          <li>
-            <button 
-              className={`flex items-center gap-3 w-full px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
-                activeTab === 'freelancers' 
-                  ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
-                  : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
-              }`}
-              onClick={() => setActiveTab('freelancers')}
-            >
-              <Briefcase size={18} />
-              <span>Prestadores</span>
-            </button>
-          </li>
-          <li>
-            <button 
-              className={`flex items-center gap-3 w-full px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
-                activeTab === 'settings' 
-                  ? 'bg-yellow-400 text-gray-950 shadow-sm font-bold' 
-                  : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900'
-              }`}
-              onClick={() => setActiveTab('settings')}
-            >
-              <SettingsIcon size={18} />
-              <span>Configurações</span>
-            </button>
-          </li>
+            </li>
+          )}
         </ul>
 
-        {/* Footer Sidebar (Clean: Primary Import & User Session Logout) */}
-        <div className="flex flex-col gap-2.5 pt-4 border-t border-gray-100 mt-auto">
-          <button 
-            className="flex items-center justify-center gap-2 w-full py-2.5 bg-gray-950 text-white rounded-lg text-xs font-bold hover:bg-gray-800 transition-colors shadow-sm cursor-pointer"
-            onClick={() => setIsImportModalOpen(true)}
-          >
-            <Upload size={14} /> Importar Planyway
-          </button>
+        {/* Footer Sidebar (Import, Sessão, Status Discreto das Integrações & Versão) */}
+        <div className="flex flex-col gap-2 pt-3 border-t border-gray-100 mt-auto">
+          {canAccessTab('timesheet') && (
+            <button 
+              className="flex items-center justify-center gap-2 w-full py-2 bg-gray-950 text-white rounded-lg text-xs font-bold hover:bg-gray-800 transition-colors shadow-sm cursor-pointer"
+              onClick={() => setIsImportModalOpen(true)}
+            >
+              <Upload size={13} /> Importar Planyway
+            </button>
+          )}
 
-          <div className="flex flex-col gap-2 bg-gray-50 border border-gray-150 p-2.5 rounded-lg text-xs mt-1">
+          <div className="flex flex-col gap-1.5 bg-gray-50 border border-gray-150 p-2.5 rounded-lg text-xs">
             <div className="flex flex-col min-w-0">
-              <span className="font-bold text-gray-900 truncate text-[11px]">{userSession?.email || 'Administrador'}</span>
-              <span className="text-[10px] text-gray-500">Sessão Ativa</span>
+              <span className="font-bold text-gray-900 truncate text-[11px]">{userSession?.name || userSession?.email || 'Administrador'}</span>
+              <span className="text-[10px] text-gray-500 truncate">{userSession?.email}</span>
             </div>
             <button 
               type="button"
@@ -1967,19 +2073,64 @@ function App() {
               className="flex items-center justify-center gap-1.5 w-full py-1.5 px-2.5 bg-white hover:bg-red-50 text-gray-700 hover:text-red-700 border border-gray-200 hover:border-red-200 rounded-md text-[11px] font-bold transition-colors cursor-pointer"
               title="Encerrar sessão e sair do sistema"
             >
-              <LogOut size={13} />
+              <LogOut size={12} />
               <span>Sair da Conta</span>
+            </button>
+          </div>
+
+          {/* Status Discreto das Integrações Externas (Supabase, Asaas, Evolution) */}
+          <div className="flex items-center justify-between gap-1 px-2 py-1.5 bg-gray-50/80 border border-gray-150 rounded-lg">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              {[
+                { key: 'supabase', label: 'Supabase', targetSubTab: 'banco', info: integrationsStatus.supabase },
+                { key: 'asaas', label: 'Asaas', targetSubTab: 'asaas', info: integrationsStatus.asaas },
+                { key: 'evolution', label: 'Evolution', targetSubTab: 'mensageria', info: integrationsStatus.evolution }
+              ].map(item => {
+                const st = item.info?.status || 'disconnected';
+                const dotColor =
+                  st === 'connected'
+                    ? 'bg-emerald-500'
+                    : st === 'connecting'
+                      ? 'bg-amber-400 animate-pulse'
+                      : 'bg-red-500';
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => {
+                      if (canAccessTab('settings')) {
+                        setActiveTab('settings');
+                        setSettingsSubTab(item.targetSubTab);
+                      }
+                    }}
+                    className="flex items-center gap-1 text-[10px] font-semibold text-gray-600 hover:text-gray-950 transition-colors cursor-pointer"
+                    title={`${item.label}: ${item.info?.detail || st} (clique para configurar)`}
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`}></span>
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => refreshIntegrationsStatus(true)}
+              disabled={isCheckingIntegrations}
+              className="text-gray-400 hover:text-gray-700 p-0.5 rounded cursor-pointer disabled:opacity-40"
+              title="Reverificar status das integrações"
+            >
+              <RefreshCw size={10} className={isCheckingIntegrations ? 'animate-spin' : ''} />
             </button>
           </div>
 
           <button
             type="button"
             onClick={() => setIsChangelogOpen(true)}
-            className="flex items-center justify-center gap-1.5 text-[10px] text-gray-500 hover:text-gray-900 hover:bg-gray-100 py-1 px-2 rounded-md transition-colors cursor-pointer mt-0.5"
+            className="flex items-center justify-center gap-1.5 text-[10px] text-gray-500 hover:text-gray-900 hover:bg-gray-100 py-1 px-2 rounded-md transition-colors cursor-pointer"
             title="Clique para ver o histórico de versões e atualizações"
           >
             <Server size={10} className="text-yellow-600" />
-            <span className="font-semibold">Versão {APP_VERSION} Online</span>
+            <span className="font-semibold">Versão {APP_VERSION}</span>
             <span className="text-[9px] text-gray-400 underline">Changelog</span>
           </button>
         </div>
@@ -2116,15 +2267,45 @@ function App() {
             />
           )}
 
-          {activeTab === 'settings' && (
-            <div className="flex flex-col gap-6">
-              <div>
-                <h1 className="font-title text-2xl font-bold text-gray-900">Configurações</h1>
-                <p className="text-sm text-gray-500">Gerencie os dados da sua empresa, valores padrão de horas, conexão Supabase, integrações Asaas e e-mail.</p>
+          {activeTab === 'settings' && canAccessTab('settings') && (
+            <div className="flex flex-col gap-5">
+              <div className="flex flex-col gap-3">
+                <div>
+                  <h1 className="font-title text-2xl font-bold text-gray-900">Configurações</h1>
+                  <p className="text-sm text-gray-500">Navegue pelas seções abaixo ou pelo submenu lateral de Configurações.</p>
+                </div>
+
+                {/* Barra de Submenus Superior (complementa o submenu lateral) */}
+                <div className="flex flex-wrap items-center gap-1.5 bg-white border border-gray-200 rounded-xl p-1.5 shadow-2xs">
+                  {[
+                    { id: 'empresa', label: 'Empresa & Geral' },
+                    { id: 'usuarios', label: 'Usuários & Permissões' },
+                    { id: 'categorias', label: 'Categorias' },
+                    { id: 'banco', label: 'Banco (Supabase)' },
+                    { id: 'asaas', label: 'Asaas & Fiscal' },
+                    { id: 'mensageria', label: 'E-mail & WhatsApp' }
+                  ].map(sub => (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => setSettingsSubTab(sub.id)}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        settingsSubTab === sub.id
+                          ? 'bg-yellow-400 text-gray-950 shadow-2xs'
+                          : 'text-gray-500 hover:text-gray-900 hover:bg-gray-50'
+                      }`}
+                    >
+                      {sub.label}
+                    </button>
+                  ))}
+                </div>
               </div>
               
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
 
+                {/* SEÇÃO 1: EMPRESA & GERAL */}
+                {settingsSubTab === 'empresa' && (
+                  <>
                 {/* Company Profile & Default Rate Settings Card */}
                 <div className="bg-white border border-gray-150 rounded-xl p-6 shadow-xs flex flex-col gap-4 md:col-span-2">
                   <div className="flex items-center justify-between border-b border-gray-100 pb-3">
@@ -2285,7 +2466,12 @@ function App() {
                     </div>
                   </form>
                 </div>
+                  </>
+                )}
 
+                {/* SEÇÃO 3: CATEGORIAS (Serviços, Receitas Extras e Despesas) */}
+                {settingsSubTab === 'categorias' && (
+                  <>
                 {/* Service Categories Management Card */}
                 <div className="bg-white border border-gray-150 rounded-xl p-6 shadow-xs flex flex-col gap-4 md:col-span-2">
                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between pb-3 border-b border-gray-100 gap-2">
@@ -2690,6 +2876,15 @@ function App() {
                     })}
                   </div>
                 </div>
+                  </>
+                )}
+
+                {/* SEÇÃO 2: USUÁRIOS & PERMISSÕES */}
+                {settingsSubTab === 'usuarios' && (
+                  <>
+                <div className="md:col-span-2">
+                  <UserManagementPanel />
+                </div>
 
                 {/* Access Control & Password Settings Card */}
                 <div className="bg-white border border-gray-150 rounded-xl p-6 shadow-xs flex flex-col gap-4 md:col-span-2">
@@ -2750,9 +2945,14 @@ function App() {
                     </div>
                   </form>
                 </div>
+                  </>
+                )}
 
+                {/* SEÇÃO 4: BANCO DE DADOS (SUPABASE) */}
+                {settingsSubTab === 'banco' && (
+                  <>
                 {/* Supabase Database Connection Card */}
-                <div className="bg-white border border-gray-150 rounded-xl p-6 shadow-xs flex flex-col gap-4">
+                <div className="bg-white border border-gray-150 rounded-xl p-6 shadow-xs flex flex-col gap-4 md:col-span-2">
                   <div>
                     <h3 className="font-title text-base font-bold text-gray-900 flex items-center gap-2">
                       <Server size={18} className="text-emerald-600" />
@@ -2813,9 +3013,14 @@ function App() {
                     </p>
                   </div>
                 </div>
+                  </>
+                )}
 
+                {/* SEÇÃO 5: ASAAS & FISCAL (NFS-e) */}
+                {settingsSubTab === 'asaas' && (
+                  <>
                 {/* Asaas Integration Card */}
-                <div className="bg-white border border-gray-150 rounded-xl p-6 shadow-xs flex flex-col gap-4">
+                <div className="bg-white border border-gray-150 rounded-xl p-6 shadow-xs flex flex-col gap-4 md:col-span-2">
                   <div className="flex flex-col gap-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h3 className="font-title text-base font-bold text-gray-900">Integração com o Asaas (Backend Seguro)</h3>
@@ -3115,7 +3320,12 @@ function App() {
                     </ol>
                   </div>
                 </div>
+                  </>
+                )}
 
+                {/* SEÇÃO 6: E-MAIL (SMTP) & WHATSAPP (EVOLUTION) */}
+                {settingsSubTab === 'mensageria' && (
+                  <>
                 {/* Email Server / SMTP Settings Card */}
                 <div className="bg-white border border-gray-150 rounded-xl p-6 shadow-xs flex flex-col gap-5 md:col-span-2">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-gray-100 pb-3 gap-2">
@@ -3579,8 +3789,11 @@ function App() {
                     </div>
                   </div>
                 </div>
+                  </>
+                )}
 
-                {/* Reset System Card */}
+                {/* Reset System Card (na aba Empresa & Geral) */}
+                {settingsSubTab === 'empresa' && (
                 <div className="bg-white border-2 border-red-200 rounded-xl p-6 shadow-sm flex flex-col gap-4 md:col-span-2">
                   <div>
                     <h3 className="font-title text-base font-bold text-red-600 flex items-center gap-2">
@@ -3602,6 +3815,7 @@ function App() {
                     </button>
                   </div>
                 </div>
+                )}
 
               </div>
             </div>

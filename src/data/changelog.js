@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '1.12.0',
+    date: '07/12/2026',
+    title: 'Gestão de Usuários com Permissões por Tela, Submenus em Configurações e Status de Integrações',
+    changes: [
+      'Nova tela "Usuários & Permissões" em Configurações: crie, edite, ative/inative e exclua usuários com permissão granular por menu (Dashboard, Clientes, Timesheet, Relatórios, Financeiro, Prestadores e Configurações) e senhas criptografadas em AES-256-GCM no backend.',
+      'Reorganização completa de Configurações com submenu lateral expansível e barra superior em 6 seções (Empresa & Geral, Usuários & Permissões, Categorias, Banco Supabase, Asaas & Fiscal e E-mail & WhatsApp), eliminando a rolagem extensa.',
+      'Removido o banner "Online (Supabase)" do topo da barra lateral e adicionado indicador discreto no rodapé com bolinhas de status em tempo real (verde/amarelo/vermelho) para Supabase, Asaas e Evolution API.'
+    ]
+  },
+  {
     version: '1.11.1',
     date: '07/12/2026',
     title: 'Migração Automática do Cofre AES-256 ao Ativar SESSION_SECRET',

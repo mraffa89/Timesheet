@@ -38,7 +38,7 @@ export default function LoginScreen({ onLogin, companyInfo, freelancers = [] }) 
       const inputEmail = email.trim().toLowerCase();
       const cleanPassword = password.trim();
 
-      // 1. Autenticação segura do Administrador via Backend (Cookie HttpOnly HMAC-SHA256)
+      // 1. Autenticação segura via Backend (Admin Mestre + Usuários do Sistema com Cookie HttpOnly)
       try {
         const authRes = await fetch('/api/auth/login', {
           method: 'POST',
@@ -49,10 +49,14 @@ export default function LoginScreen({ onLogin, companyInfo, freelancers = [] }) 
         const authData = await authRes.json().catch(() => ({}));
         if (authRes.ok && authData.authenticated && authData.user) {
           const userSession = {
+            id: authData.user.id || 'master-admin',
             email: authData.user.email,
-            name: companyInfo?.brandName || 'Matheus Raffa',
-            role: 'Administrador',
-            allowedTabs: ['dashboard', 'clients', 'timesheet', 'reports', 'financial', 'freelancers', 'settings'],
+            name: authData.user.name || companyInfo?.brandName || 'Matheus Raffa',
+            role: authData.user.role || 'Administrador',
+            isMaster: Boolean(authData.user.isMaster),
+            allowedTabs: Array.isArray(authData.user.allowedTabs) && authData.user.allowedTabs.length > 0
+              ? authData.user.allowedTabs
+              : ['dashboard', 'clients', 'timesheet', 'reports', 'financial', 'freelancers', 'settings'],
             loggedAt: new Date().toISOString()
           };
           localStorage.setItem('raffa_session_user', JSON.stringify(userSession));
@@ -61,12 +65,8 @@ export default function LoginScreen({ onLogin, companyInfo, freelancers = [] }) 
           onLogin(userSession);
           return;
         }
-        if (authRes.status === 429) {
-          setErrorMessage(authData.error || 'Muitas tentativas de login. Aguarde alguns minutos.');
-          return;
-        }
-        if (authRes.status === 401 && authData.reason === 'wrong_password') {
-          setErrorMessage(authData.error || 'A senha informada está incorreta para a conta de Administrador.');
+        if (authRes.status === 429 || authRes.status === 403 || (authRes.status === 401 && authData.reason === 'wrong_password')) {
+          setErrorMessage(authData.error || 'Não foi possível autenticar este usuário.');
           return;
         }
       } catch (backendAuthErr) {
