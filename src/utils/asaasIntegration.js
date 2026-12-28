@@ -617,9 +617,7 @@ export async function createAsaasBilling(params = {}) {
           amount,
           period,
           dueDate,
-          client: params.client,
-          apiKey: token,
-          environment: env
+          client: params.client
         });
         invoiceScheduled = nfeRes.invoiceScheduled;
         invoiceId = nfeRes.invoiceId || '';

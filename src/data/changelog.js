@@ -3,6 +3,14 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '2.2.1',
+    date: '28/12/2026',
+    title: 'Correção no Agendamento Automático de NFS-e ao Gerar Cobrança no Asaas',
+    changes: [
+      'Corrigido erro "Can\'t find variable: token" (e referência obsoleta a env) ao chamar scheduleAsaasInvoiceForPayment após a migração do Asaas para proxy 100% backend-only.'
+    ]
+  },
+  {
     version: '2.2.0',
     date: '07/12/2026',
     title: 'Servidor MCP v2.2 (Read-Only Definitivo) — Lista Única Somente-Leitura, Competência Real e Paginação Completa',
