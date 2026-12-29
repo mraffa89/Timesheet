@@ -664,7 +664,9 @@ export const CLOUD_SETTING_KEYS = [
   'raffa_revenue_categories_v1',
   'raffa_expense_categories_v1',
   'raffa_financial_cancelled_subs_v1',
-  'raffa_financial_whatsapp_alerts_config_v1'
+  'raffa_financial_whatsapp_alerts_config_v1',
+  'raffa_asaas_reconcile_memory_v1',
+  'raffa_asaas_ignored_tx_v1'
 ];
 
 export async function getSystemSettingsDb() {

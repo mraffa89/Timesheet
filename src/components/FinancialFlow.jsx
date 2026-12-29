@@ -32,6 +32,7 @@ import {
 import {
   syncAsaasSnapshotIfNeeded,
   ASAAS_SNAPSHOT_UPDATED_EVENT,
+  fetchAsaasFinancialTransactions,
   advanceDateByAsaasCycle,
   fetchLatestIpca12m,
   renewAsaasSubscription
@@ -39,7 +40,7 @@ import {
 import { formatCpfCnpj } from '../utils/cnpjLookup';
 import PrivacyToggle from './PrivacyToggle';
 import ExtraRevenueModal, { DEFAULT_REVENUE_CATEGORIES, DEFAULT_EXPENSE_CATEGORIES } from './ExtraRevenueModal';
-import AsaasReconciliationModal from './AsaasReconciliationModal';
+import AsaasReconciliationModal, { IGNORED_TX_STORAGE_KEY } from './AsaasReconciliationModal';
 
 const SNAPSHOT_CACHE_KEY = 'raffa_asaas_financial_snapshot_v1';
 
@@ -286,6 +287,8 @@ export default function FinancialFlow({
   const [showExitedPrevMonth, setShowExitedPrevMonth] = useState(true);
   const [reconcilingExtraItemId, setReconcilingExtraItemId] = useState(null);
   const [selectedPaymentToReconcile, setSelectedPaymentToReconcile] = useState('');
+  const [pendingAsaasExpensesInfo, setPendingAsaasExpensesInfo] = useState(null);
+  const [isAutoReconcilePromptOpen, setIsAutoReconcilePromptOpen] = useState(false);
   const nowObj = useMemo(() => new Date(), []);
   const currentYear = nowObj.getFullYear();
   const currentMonthKey = `${currentYear}-${String(nowObj.getMonth() + 1).padStart(2, '0')}`;
@@ -407,6 +410,48 @@ export default function FinancialFlow({
       handleSyncAsaas(false);
     }
   }, [hasAsaasToken]);
+
+  // Verifica automaticamente despesas pendentes do extrato Asaas no 1º acesso à página Financeira
+  useEffect(() => {
+    if (!hasAsaasToken) return;
+    let cancelled = false;
+    const [cy, cm] = currentMonthKey.split('-').map(Number);
+    const lastDay = new Date(cy, cm, 0).getDate();
+    const startDate = `${currentMonthKey}-01`;
+    const finishDate = `${currentMonthKey}-${String(lastDay).padStart(2, '0')}`;
+
+    fetchAsaasFinancialTransactions({ startDate, finishDate, maxPages: 4 })
+      .then(res => {
+        if (cancelled) return;
+        const importedIds = new Set((expenses || []).map(e => e.asaasTransactionId).filter(Boolean));
+        let ignoredIds = [];
+        try {
+          const raw = localStorage.getItem(IGNORED_TX_STORAGE_KEY);
+          ignoredIds = raw ? JSON.parse(raw) : [];
+        } catch (_) {}
+        const ignoredSet = new Set(Array.isArray(ignoredIds) ? ignoredIds : []);
+
+        const pendingOutflows = (res.transactions || []).filter(tx =>
+          tx.value < 0 && !importedIds.has(tx.id) && !ignoredSet.has(tx.id)
+        );
+        const total = pendingOutflows.reduce((acc, tx) => acc + Math.abs(tx.value), 0);
+        setPendingAsaasExpensesInfo({
+          count: pendingOutflows.length,
+          total,
+          monthLabel: formatMonthLabelPT(currentMonthKey),
+          preview: pendingOutflows.slice(0, 4)
+        });
+
+        const promptKey = `raffa_asaas_auto_reconcile_prompted_${currentMonthKey}`;
+        if (pendingOutflows.length > 0 && !sessionStorage.getItem(promptKey)) {
+          sessionStorage.setItem(promptKey, '1');
+          setIsAutoReconcilePromptOpen(true);
+        }
+      })
+      .catch(() => {});
+
+    return () => { cancelled = true; };
+  }, [hasAsaasToken, currentMonthKey]);
 
   // Lista de meses para o seletor amigável (14 meses atrás até +12 meses à frente)
   const selectableMonthsList = useMemo(() => getMonthRangeKeys(14, 12), []);
@@ -2292,7 +2337,13 @@ export default function FinancialFlow({
                     className="px-3 py-1.5 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                     title="Buscar saídas e pagamentos do extrato Asaas para conciliar e lançar como custos"
                   >
-                    <Download size={13} /> Importar do Asaas
+                    <Download size={13} />
+                    <span>Importar do Asaas</span>
+                    {pendingAsaasExpensesInfo?.count > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-gray-950 text-yellow-300 text-[10px] font-black">
+                        {pendingAsaasExpensesInfo.count}
+                      </span>
+                    )}
                   </button>
                 )}
                 <button
@@ -3693,6 +3744,7 @@ export default function FinancialFlow({
           } else if (onAddExpense) {
             items.forEach(item => onAddExpense(item));
           }
+          setPendingAsaasExpensesInfo(prev => prev ? { ...prev, count: Math.max(0, prev.count - items.length) } : null);
         }}
         onConfirmRevenues={(items) => {
           if (onAddExtraRevenuesBulk) {
@@ -3702,6 +3754,90 @@ export default function FinancialFlow({
           }
         }}
       />
+
+      {/* Popup Automático de Lembrete de Conciliação de Despesas Asaas (1º acesso na sessão) */}
+      {isAutoReconcilePromptOpen && pendingAsaasExpensesInfo?.count > 0 && (
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setIsAutoReconcilePromptOpen(false)}
+        >
+          <div
+            className="bg-white border border-gray-200 rounded-2xl p-6 max-w-md w-full shadow-2xl flex flex-col gap-4 animate-in fade-in-0 zoom-in-95"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-yellow-100 text-yellow-800 border border-yellow-200">
+                  <BellRing size={18} />
+                </div>
+                <div>
+                  <h3 className="font-title text-sm font-bold text-gray-950">
+                    Despesas do Asaas aguardando conciliação
+                  </h3>
+                  <p className="text-[11px] text-gray-500">
+                    {pendingAsaasExpensesInfo.monthLabel}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsAutoReconcilePromptOpen(false)}
+                className="text-gray-400 hover:text-gray-900 p-1 rounded-lg hover:bg-gray-100 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <p className="text-xs text-gray-700 leading-relaxed">
+              Encontramos <strong>{pendingAsaasExpensesInfo.count}</strong>{' '}
+              {pendingAsaasExpensesInfo.count === 1 ? 'saída no extrato do Asaas' : 'saídas no extrato do Asaas'} somando{' '}
+              <strong className="text-red-600 privacy-money">{formatCurrency(pendingAsaasExpensesInfo.total)}</strong> que ainda não foram conciliadas nos seus Custos & Despesas.
+            </p>
+
+            {pendingAsaasExpensesInfo.preview?.length > 0 && (
+              <div className="bg-gray-50 border border-gray-200 rounded-xl divide-y divide-gray-200/70 text-[11px]">
+                {pendingAsaasExpensesInfo.preview.map(tx => (
+                  <div key={tx.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="font-mono text-gray-500 mr-1.5">{formatDateBr(tx.date)}</span>
+                      <span className="font-semibold text-gray-800 truncate">{tx.description || tx.type || 'Saída Asaas'}</span>
+                    </div>
+                    <span className="font-black text-red-600 shrink-0 privacy-money">
+                      - {formatCurrency(Math.abs(tx.value))}
+                    </span>
+                  </div>
+                ))}
+                {pendingAsaasExpensesInfo.count > pendingAsaasExpensesInfo.preview.length && (
+                  <div className="px-3 py-1.5 text-center text-[10px] font-semibold text-gray-500">
+                    + {pendingAsaasExpensesInfo.count - pendingAsaasExpensesInfo.preview.length} outro(s) lançamento(s)
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setIsAutoReconcilePromptOpen(false)}
+                className="px-3.5 py-2 border border-gray-200 text-gray-700 hover:bg-gray-50 rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                Lembrar depois
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAutoReconcilePromptOpen(false);
+                  setActiveSubTab('expenses');
+                  setReconcileModalMode('expenses');
+                }}
+                className="px-4 py-2 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-lg text-xs font-bold cursor-pointer"
+              >
+                Conciliar Despesas Agora
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

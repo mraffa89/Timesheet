@@ -13,9 +13,10 @@ import {
   Square
 } from 'lucide-react';
 import { fetchAsaasFinancialTransactions } from '../utils/asaasIntegration';
+import { saveSystemSettingsDb } from '../lib/supabase';
 
-const IGNORED_TX_STORAGE_KEY = 'raffa_asaas_ignored_tx_v1';
-const MEMORY_STORAGE_KEY = 'raffa_asaas_reconcile_memory_v1';
+export const IGNORED_TX_STORAGE_KEY = 'raffa_asaas_ignored_tx_v1';
+export const MEMORY_STORAGE_KEY = 'raffa_asaas_reconcile_memory_v1';
 
 const TX_TYPE_LABELS = {
   BILL_PAYMENT: 'Pagamento de Boleto',
@@ -74,6 +75,13 @@ function saveJsonStorage(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch (_) {}
+  // Persiste também na nuvem (Supabase system_settings) para manter memória entre dispositivos/navegadores
+  saveSystemSettingsDb({ [key]: value }).catch(() => {});
+}
+
+function toCentsKey(val) {
+  const num = Math.round(Math.abs(Number(val) || 0) * 100);
+  return num > 0 ? String(num) : '';
 }
 
 function isItemActiveInMonth(item, ym) {
@@ -102,10 +110,49 @@ function pickCategoryMatching(categories, patterns) {
   return '';
 }
 
-function suggestExpenseCategory(tx, expenseCategories, memory) {
+function suggestExpenseCategory(tx, expenseCategories, memory, existingExpenses = []) {
   const memKey = normalizeMemoryKey(tx.description || tx.type);
-  if (memKey && memory?.expenses?.[memKey] && expenseCategories.includes(memory.expenses[memKey])) {
-    return { category: memory.expenses[memKey], reason: 'Aprendido' };
+  const centsKey = toCentsKey(tx.value);
+
+  // 1. Memória persistente por nome exato ou parcial
+  const byNameMap = memory?.expenses || {};
+  if (memKey && byNameMap[memKey] && expenseCategories.includes(byNameMap[memKey])) {
+    return { category: byNameMap[memKey], reason: 'Aprendido (nome)' };
+  }
+  if (memKey && memKey.length >= 6) {
+    const partialEntry = Object.entries(byNameMap).find(([k, cat]) =>
+      k.length >= 6 && (memKey.includes(k) || k.includes(memKey)) && expenseCategories.includes(cat)
+    );
+    if (partialEntry) {
+      return { category: partialEntry[1], reason: 'Aprendido (nome)' };
+    }
+  }
+
+  // 2. Memória persistente por valor exato (ex: aluguel, contabilidade, ferramentas fixas)
+  const byAmountMap = memory?.expensesByAmount || {};
+  if (centsKey && byAmountMap[centsKey] && expenseCategories.includes(byAmountMap[centsKey])) {
+    return { category: byAmountMap[centsKey], reason: 'Aprendido (mesmo valor)' };
+  }
+
+  // 3. Inferência pelo histórico de despesas já cadastradas no sistema (nome ou valor exato)
+  if (Array.isArray(existingExpenses) && existingExpenses.length > 0) {
+    if (memKey && memKey.length >= 5) {
+      const sameNameExp = existingExpenses.find(e => {
+        const ek = normalizeMemoryKey(e.description);
+        return ek.length >= 5 && (ek === memKey || memKey.includes(ek) || ek.includes(memKey)) && expenseCategories.includes(e.category);
+      });
+      if (sameNameExp) {
+        return { category: sameNameExp.category, reason: 'Histórico (nome)' };
+      }
+    }
+    if (centsKey) {
+      const sameValExp = existingExpenses.find(e =>
+        toCentsKey(e.amount) === centsKey && expenseCategories.includes(e.category)
+      );
+      if (sameValExp) {
+        return { category: sameValExp.category, reason: 'Histórico (mesmo valor)' };
+      }
+    }
   }
 
   const text = `${tx.type || ''} ${tx.description || ''}`
@@ -139,13 +186,15 @@ function suggestExpenseCategory(tx, expenseCategories, memory) {
 
 function suggestRevenueMatch(tx, clients, revenueCategories, memory) {
   const memKey = normalizeMemoryKey(tx.description || tx.type);
-  const remembered = memKey ? memory?.revenues?.[memKey] : null;
+  const centsKey = toCentsKey(tx.value);
+  const remembered = (memKey ? memory?.revenues?.[memKey] : null) || (centsKey ? memory?.revenuesByAmount?.[centsKey] : null);
+  const rememberedByAmountOnly = !(memKey && memory?.revenues?.[memKey]) && Boolean(centsKey && memory?.revenuesByAmount?.[centsKey]);
   if (remembered) {
     const validClient = remembered.clientId && clients.some(c => c.id === remembered.clientId) ? remembered.clientId : '';
     const validCat = remembered.category && revenueCategories.includes(remembered.category)
       ? remembered.category
       : (revenueCategories[0] || 'Serviço Extra / Avulso');
-    return { clientId: validClient, category: validCat, reason: 'Aprendido' };
+    return { clientId: validClient, category: validCat, reason: rememberedByAmountOnly ? 'Aprendido (mesmo valor)' : 'Aprendido (nome)' };
   }
 
   // Tenta encontrar menção direta a algum cliente cadastrado na descrição do PIX/transferência
@@ -248,7 +297,7 @@ export default function AsaasReconciliationModal({
           Math.abs((parseFloat(e.amount) || 0) - absVal) <= 0.05
         ) || null;
 
-        const sug = suggestExpenseCategory(tx, expenseCategories, memory);
+        const sug = suggestExpenseCategory(tx, expenseCategories, memory, existingExpenses);
         const defaultDesc = tx.description || TX_TYPE_LABELS[tx.type] || 'Despesa Asaas';
 
         built.push({
@@ -378,8 +427,12 @@ export default function AsaasReconciliationModal({
     if (isExpenses) {
       const toCreate = chosen.map(r => {
         const memKey = normalizeMemoryKey(r.originalDescription || r.description || r.type);
+        const centsKey = toCentsKey(r.absValue);
         if (memKey && r.category) {
           memory.expenses = { ...(memory.expenses || {}), [memKey]: r.category };
+        }
+        if (centsKey && r.category) {
+          memory.expensesByAmount = { ...(memory.expensesByAmount || {}), [centsKey]: r.category };
         }
         return {
           description: (r.description || r.typeLabel || 'Despesa Asaas').trim(),
@@ -399,10 +452,17 @@ export default function AsaasReconciliationModal({
     } else {
       const toCreate = chosen.map(r => {
         const memKey = normalizeMemoryKey(r.originalDescription || r.description || r.type);
+        const centsKey = toCentsKey(r.absValue);
         if (memKey) {
           memory.revenues = {
             ...(memory.revenues || {}),
             [memKey]: { clientId: r.clientId || '', category: r.category || '' }
+          };
+        }
+        if (centsKey) {
+          memory.revenuesByAmount = {
+            ...(memory.revenuesByAmount || {}),
+            [centsKey]: { clientId: r.clientId || '', category: r.category || '' }
           };
         }
         return {

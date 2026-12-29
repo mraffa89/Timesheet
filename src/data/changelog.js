@@ -3,6 +3,15 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '2.3.4',
+    date: '29/12/2026',
+    title: 'Alerta Automático de Despesas Asaas no 1º Acesso e Memória Persistente na Nuvem',
+    changes: [
+      'Verificação automática de despesas pendentes no extrato Asaas ao entrar na aba Financeiro: abre um popup de lembrete no 1º acesso da sessão com prévia das saídas e botão direto para conciliar.',
+      'Memória persistente sincronizada na nuvem (Supabase) para categorias e itens ignorados: aprende automaticamente por nome (exato ou parcial) e por valor exato, além de inferir pelo histórico de despesas já cadastradas.'
+    ]
+  },
+  {
     version: '2.3.3',
     date: '29/12/2026',
     title: 'Conciliação entre Projeções Manuais (Receitas Extras) e Cobranças Reais do Asaas',
