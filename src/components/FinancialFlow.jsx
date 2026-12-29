@@ -479,12 +479,27 @@ export default function FinancialFlow({
       const endDateRef = sub.endDate || sub.computedEndDate || (sub.status !== 'ACTIVE' ? (sub.lastPaymentDueDate || sub.nextDueDate) : null) || null;
       const daysUntilEnd = endDateRef ? getDaysUntil(endDateRef) : null;
 
-      // Verifica se o cliente JÁ tem outra assinatura ACTIVE mais nova/posterior (ou seja, já foi renovada!)
-      const alreadyRenewed = !!(endDateRef && activeOnlySubs.some(other =>
-        other.id !== sub.id &&
-        other.customer === sub.customer &&
-        ((other.nextDueDate && other.nextDueDate > endDateRef) || (other.dateCreated && sub.dateCreated && other.dateCreated > sub.dateCreated))
-      ));
+      // Verifica se o cliente JÁ tem outra assinatura ACTIVE que realmente substitui/renova ESTA assinatura
+      // (evita que uma assinatura menor paralela do mesmo cliente, ex: hospedagem, esconda o alerta de renovação da assinatura maior!)
+      const subVal = parseFloat(sub.value) || 0;
+      const endRefMs = endDateRef ? Date.parse(`${endDateRef}T12:00:00`) : null;
+      const alreadyRenewed = !!(endDateRef && activeOnlySubs.some(other => {
+        if (other.id === sub.id || other.customer !== sub.customer) return false;
+        const otherVal = parseFloat(other.value) || 0;
+        // Valor compatível com renovação (entre 65% e 200% do contrato original)
+        if (subVal > 0 && (otherVal < subVal * 0.65 || otherVal > subVal * 2.0)) return false;
+        // Assinatura paralela criada muito antes (> 60 dias antes do término) não é renovação
+        if (other.dateCreated && endRefMs) {
+          const otherCreatedMs = Date.parse(`${String(other.dateCreated).slice(0, 10)}T12:00:00`);
+          if (Number.isFinite(otherCreatedMs) && (endRefMs - otherCreatedMs) > 60 * 86400000) {
+            return false;
+          }
+        }
+        return Boolean(
+          (other.nextDueDate && other.nextDueDate > endDateRef) ||
+          (other.dateCreated && sub.dateCreated && other.dateCreated > sub.dateCreated)
+        );
+      }));
 
       const isExpiring30 = !isCancelled && !alreadyRenewed && daysUntilEnd !== null && daysUntilEnd <= 30;
       const isExpiringWindow = !isCancelled && !alreadyRenewed && daysUntilEnd !== null && daysUntilEnd <= renewalWindowDays;
@@ -940,7 +955,7 @@ export default function FinancialFlow({
     return Array.from(map.values()).sort((a, b) => b.total - a.total);
   }, [filteredPeriodItems]);
 
-  // Receitas / clientes presentes no mês anterior que NÃO aparecem no mês atual (churn / saída visual com baixa opacidade)
+  // Receitas / assinaturas presentes no mês anterior que NÃO aparecem no mês atual (churn total OU saída de assinatura específica)
   const exitedFromPrevMonth = useMemo(() => {
     if (activePeriodMonths.length !== 1 || statusFilter !== 'all') return [];
     const curYm = activePeriodMonths[0];
@@ -949,50 +964,100 @@ export default function FinancialFlow({
     const curBucket = monthlyDataMap[curYm];
     if (!prevBucket || !Array.isArray(prevBucket.items) || prevBucket.items.length === 0) return [];
 
+    const curItems = (curBucket?.items || []).filter(item => (parseFloat(item.value) || 0) > 0);
     const activeCurKeys = new Set();
     const activeCurNames = new Set();
-    (curBucket?.items || []).forEach(item => {
-      if ((parseFloat(item.value) || 0) > 0) {
-        if (item.customer) activeCurKeys.add(item.customer);
-        if (item.customerName) activeCurNames.add(normalizeTextKey(item.customerName));
+    const activeCurSubs = new Set();
+    const curItemsByCustomer = new Map();
+
+    curItems.forEach(item => {
+      if (item.customer) {
+        activeCurKeys.add(item.customer);
+        if (!curItemsByCustomer.has(item.customer)) curItemsByCustomer.set(item.customer, []);
+        curItemsByCustomer.get(item.customer).push(item);
       }
+      if (item.customerName) activeCurNames.add(normalizeTextKey(item.customerName));
+      if (item.subscription) activeCurSubs.add(item.subscription);
     });
 
-    const prevMap = new Map();
+    const exitedMap = new Map();
+    const prevMonthLabel = formatMonthLabelPT(prevYm);
+    const curMonthStart = `${curYm}-01`;
+
     prevBucket.items.forEach(item => {
       const val = parseFloat(item.value) || 0;
       if (val <= 0) return;
-      const key = item.customer || item.customerName;
+      const custKey = item.customer || item.customerName;
       const normName = normalizeTextKey(item.customerName);
-      if ((item.customer && activeCurKeys.has(item.customer)) || (normName && activeCurNames.has(normName))) return;
-      if (!prevMap.has(key)) {
-        prevMap.set(key, {
-          customerId: item.customer,
-          customerName: item.customerName,
-          customerCnpj: item.customerCnpj,
-          prevTotal: 0,
-          prevMonthLabel: formatMonthLabelPT(prevYm),
-          items: []
+      const clientStillActiveInCur = (item.customer && activeCurKeys.has(item.customer)) || (normName && activeCurNames.has(normName));
+
+      if (!clientStillActiveInCur) {
+        // Caso 1: Cliente inteiro saiu do mês
+        const mapKey = `client::${custKey}`;
+        if (!exitedMap.has(mapKey)) {
+          exitedMap.set(mapKey, {
+            key: mapKey,
+            exitType: 'client',
+            customerId: item.customer,
+            customerName: item.customerName,
+            customerCnpj: item.customerCnpj,
+            exitedSubId: null,
+            exitedDescription: '',
+            prevTotal: 0,
+            prevMonthLabel,
+            items: []
+          });
+        }
+        const g = exitedMap.get(mapKey);
+        g.prevTotal += val;
+        g.items.push(item);
+      } else if (item.subscription && !activeCurSubs.has(item.subscription)) {
+        // Caso 2: Cliente ainda tem outra cobrança/assinatura menor ativa no mês, mas ESTA assinatura saiu!
+        // Evita falso positivo se houve renovação (nova cobrança/assinatura de valor semelhante no mês atual)
+        const custCurItems = curItemsByCustomer.get(item.customer) || [];
+        const hasReplacementInCur = custCurItems.some(ci => {
+          if (ci.subscription === item.subscription) return true;
+          const ciVal = parseFloat(ci.value) || 0;
+          // Se há outra cobrança no mês atual com valor compatível (renovação com IPCA), considera substituída
+          return ciVal >= val * 0.65 && ciVal <= val * 2.0 && ci.subscription !== item.subscription && !prevBucket.items.some(pi => pi.subscription && pi.subscription === ci.subscription);
         });
+        if (hasReplacementInCur) return;
+
+        const mapKey = `sub::${item.subscription}`;
+        if (!exitedMap.has(mapKey)) {
+          exitedMap.set(mapKey, {
+            key: mapKey,
+            exitType: 'subscription',
+            customerId: item.customer,
+            customerName: item.customerName,
+            customerCnpj: item.customerCnpj,
+            exitedSubId: item.subscription,
+            exitedDescription: item.description || 'Assinatura',
+            prevTotal: 0,
+            prevMonthLabel,
+            items: []
+          });
+        }
+        const g = exitedMap.get(mapKey);
+        g.prevTotal += val;
+        g.items.push(item);
       }
-      const g = prevMap.get(key);
-      g.prevTotal += val;
-      g.items.push(item);
     });
 
     const q = searchQuery.toLowerCase().trim();
-    const curMonthStart = `${curYm}-01`;
 
-    return Array.from(prevMap.values())
-      .filter(g => !q || (g.customerName || '').toLowerCase().includes(q))
+    return Array.from(exitedMap.values())
+      .filter(g => !q || (g.customerName || '').toLowerCase().includes(q) || (g.exitedDescription || '').toLowerCase().includes(q))
       .map(g => {
-        const custSubs = subscriptionsWithAlerts.filter(s => s.customer === g.customerId);
+        const targetSubs = g.exitedSubId
+          ? subscriptionsWithAlerts.filter(s => s.id === g.exitedSubId)
+          : subscriptionsWithAlerts.filter(s => s.customer === g.customerId);
         let reason = 'Sem cobrança neste mês';
-        if (custSubs.some(s => s.isCancelled)) {
+        if (targetSubs.some(s => s.isCancelled)) {
           reason = 'Assinatura cancelada';
-        } else if (custSubs.some(s => s.isExcluded)) {
+        } else if (targetSubs.some(s => s.isExcluded)) {
           reason = 'Removida da projeção';
-        } else if (custSubs.some(s => s.endDateRef && s.endDateRef < curMonthStart)) {
+        } else if (targetSubs.some(s => s.endDateRef && s.endDateRef < curMonthStart)) {
           reason = 'Assinatura encerrada';
         } else if (g.items.every(i => i.source === 'extra_revenue')) {
           reason = 'Receita pontual no mês anterior';
@@ -2238,19 +2303,24 @@ export default function FinancialFlow({
 
                   {showExitedPrevMonth && exitedFromPrevMonth.map(exited => (
                     <div
-                      key={`exited-${exited.customerId || exited.customerName}`}
+                      key={exited.key || `exited-${exited.customerId || exited.customerName}`}
                       onClick={() => setSelectedCustomerId(exited.customerId)}
                       className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 border border-dashed border-gray-300 bg-gray-50/70 rounded-xl opacity-55 hover:opacity-85 transition-all cursor-pointer"
-                      title="Este cliente teve receita no mês anterior e não possui cobrança neste mês (não somado ao total atual)"
+                      title="Receita/assinatura presente no mês anterior que não aparece neste mês (não somada ao total atual)"
                     >
                       <div className="flex flex-col gap-0.5 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-sm font-bold text-gray-700 privacy-client">{exited.customerName}</span>
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">
-                            Saiu neste mês
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                            exited.exitType === 'subscription'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-gray-200 text-gray-600'
+                          }`}>
+                            {exited.exitType === 'subscription' ? 'Assinatura saiu neste mês' : 'Saiu neste mês'}
                           </span>
                         </div>
                         <span className="text-[11px] text-gray-500">
+                          {exited.exitedDescription ? `${exited.exitedDescription} • ` : ''}
                           {exited.reason} • {exited.prevMonthLabel}:{' '}
                           <strong className="privacy-money">{formatCurrency(exited.prevTotal)}</strong>
                         </span>

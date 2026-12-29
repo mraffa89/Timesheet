@@ -3,6 +3,15 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '2.3.2',
+    date: '29/12/2026',
+    title: 'Correção de Renovação e Radar de Saídas para Clientes com Múltiplas Assinaturas',
+    changes: [
+      'Corrigido falso positivo em alreadyRenewed: uma assinatura menor paralela do mesmo cliente não oculta mais o alerta de renovação de uma assinatura principal encerrada/vencendo.',
+      'Radar de receitas que saíram (cards com opacidade reduzida) agora detecta também saídas parciais de assinaturas específicas quando o cliente mantém outra cobrança menor ativa no mês.'
+    ]
+  },
+  {
     version: '2.3.1',
     date: '29/12/2026',
     title: 'Sincronização Automática do Asaas no Acesso, Assinaturas Inativas/Expiradas e Ajuste de Parcelas na Renovação',
