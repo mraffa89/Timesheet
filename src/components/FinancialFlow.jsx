@@ -411,48 +411,6 @@ export default function FinancialFlow({
     }
   }, [hasAsaasToken]);
 
-  // Verifica automaticamente despesas pendentes do extrato Asaas no 1º acesso à página Financeira
-  useEffect(() => {
-    if (!hasAsaasToken) return;
-    let cancelled = false;
-    const [cy, cm] = currentMonthKey.split('-').map(Number);
-    const lastDay = new Date(cy, cm, 0).getDate();
-    const startDate = `${currentMonthKey}-01`;
-    const finishDate = `${currentMonthKey}-${String(lastDay).padStart(2, '0')}`;
-
-    fetchAsaasFinancialTransactions({ startDate, finishDate, maxPages: 4 })
-      .then(res => {
-        if (cancelled) return;
-        const importedIds = new Set((expenses || []).map(e => e.asaasTransactionId).filter(Boolean));
-        let ignoredIds = [];
-        try {
-          const raw = localStorage.getItem(IGNORED_TX_STORAGE_KEY);
-          ignoredIds = raw ? JSON.parse(raw) : [];
-        } catch (_) {}
-        const ignoredSet = new Set(Array.isArray(ignoredIds) ? ignoredIds : []);
-
-        const pendingOutflows = (res.transactions || []).filter(tx =>
-          tx.value < 0 && !importedIds.has(tx.id) && !ignoredSet.has(tx.id)
-        );
-        const total = pendingOutflows.reduce((acc, tx) => acc + Math.abs(tx.value), 0);
-        setPendingAsaasExpensesInfo({
-          count: pendingOutflows.length,
-          total,
-          monthLabel: formatMonthLabelPT(currentMonthKey),
-          preview: pendingOutflows.slice(0, 4)
-        });
-
-        const promptKey = `raffa_asaas_auto_reconcile_prompted_${currentMonthKey}`;
-        if (pendingOutflows.length > 0 && !sessionStorage.getItem(promptKey)) {
-          sessionStorage.setItem(promptKey, '1');
-          setIsAutoReconcilePromptOpen(true);
-        }
-      })
-      .catch(() => {});
-
-    return () => { cancelled = true; };
-  }, [hasAsaasToken, currentMonthKey]);
-
   // Lista de meses para o seletor amigável (14 meses atrás até +12 meses à frente)
   const selectableMonthsList = useMemo(() => getMonthRangeKeys(14, 12), []);
 
@@ -1173,6 +1131,46 @@ export default function FinancialFlow({
       endDate: `${lastYm}-${String(lastDay).padStart(2, '0')}`
     };
   }, [customDateRange, activePeriodMonths, currentMonthKey]);
+
+  // Verifica automaticamente despesas pendentes do extrato Asaas para o período ativo (e abre popup no 1º acesso)
+  useEffect(() => {
+    if (!hasAsaasToken || !reconcilePeriodBounds?.startDate || !reconcilePeriodBounds?.endDate) return;
+    let cancelled = false;
+    const { startDate, endDate } = reconcilePeriodBounds;
+
+    fetchAsaasFinancialTransactions({ startDate, finishDate: endDate, maxPages: 4 })
+      .then(res => {
+        if (cancelled) return;
+        const importedIds = new Set((expenses || []).map(e => e.asaasTransactionId).filter(Boolean));
+        let ignoredIds = [];
+        try {
+          const raw = localStorage.getItem(IGNORED_TX_STORAGE_KEY);
+          ignoredIds = raw ? JSON.parse(raw) : [];
+        } catch (_) {}
+        const ignoredSet = new Set(Array.isArray(ignoredIds) ? ignoredIds : []);
+
+        const pendingOutflows = (res.transactions || []).filter(tx =>
+          tx.value < 0 && !importedIds.has(tx.id) && !ignoredSet.has(tx.id)
+        );
+        const total = pendingOutflows.reduce((acc, tx) => acc + Math.abs(tx.value), 0);
+        setPendingAsaasExpensesInfo({
+          checked: true,
+          count: pendingOutflows.length,
+          total,
+          monthLabel: activePeriodLabel,
+          preview: pendingOutflows.slice(0, 4)
+        });
+
+        const promptKey = `raffa_asaas_auto_reconcile_prompted_${currentMonthKey}`;
+        if (pendingOutflows.length > 0 && !sessionStorage.getItem(promptKey)) {
+          sessionStorage.setItem(promptKey, '1');
+          setIsAutoReconcilePromptOpen(true);
+        }
+      })
+      .catch(() => {});
+
+    return () => { cancelled = true; };
+  }, [hasAsaasToken, reconcilePeriodBounds.startDate, reconcilePeriodBounds.endDate, expenses.length]);
 
   const trackedPaymentIds = useMemo(
     () => new Set((snapshot?.payments || []).map(p => p.id).filter(Boolean)),
@@ -2331,20 +2329,32 @@ export default function FinancialFlow({
             {activeSubTab === 'expenses' && (
               <div className="flex items-center gap-2">
                 {asaasConfigured && (
-                  <button
-                    type="button"
-                    onClick={() => setReconcileModalMode('expenses')}
-                    className="px-3 py-1.5 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                    title="Buscar saídas e pagamentos do extrato Asaas para conciliar e lançar como custos"
-                  >
-                    <Download size={13} />
-                    <span>Importar do Asaas</span>
-                    {pendingAsaasExpensesInfo?.count > 0 && (
-                      <span className="px-1.5 py-0.2 rounded-full bg-gray-950 text-yellow-300 text-[10px] font-black">
-                        {pendingAsaasExpensesInfo.count}
-                      </span>
-                    )}
-                  </button>
+                  pendingAsaasExpensesInfo?.checked && pendingAsaasExpensesInfo.count === 0 ? (
+                    <button
+                      type="button"
+                      disabled
+                      className="px-3 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-default opacity-90"
+                      title="Todas as despesas do extrato Asaas neste período já foram conciliadas ou ignoradas"
+                    >
+                      <CheckCircle2 size={13} />
+                      <span>Asaas Conciliado</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setReconcileModalMode('expenses')}
+                      className="px-3 py-1.5 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                      title="Buscar saídas e pagamentos do extrato Asaas para conciliar e lançar como custos"
+                    >
+                      <Download size={13} />
+                      <span>Importar do Asaas</span>
+                      {pendingAsaasExpensesInfo?.count > 0 && (
+                        <span className="px-1.5 py-0.2 rounded-full bg-gray-950 text-yellow-300 text-[10px] font-black">
+                          {pendingAsaasExpensesInfo.count}
+                        </span>
+                      )}
+                    </button>
+                  )
                 )}
                 <button
                   type="button"
@@ -3773,6 +3783,15 @@ export default function FinancialFlow({
             asaasLinkedDate: txRow.date || '',
             notes: `${existingRev.notes ? `${existingRev.notes} | ` : ''}Vinculado ao extrato Asaas (${txRow.date}) em ${new Date().toLocaleDateString('pt-BR')}`
           });
+        }}
+        onPendingCountChange={(nextCount) => {
+          if (reconcileModalMode === 'expenses') {
+            setPendingAsaasExpensesInfo(prev => ({
+              ...(prev || {}),
+              checked: true,
+              count: nextCount
+            }));
+          }
         }}
       />
 

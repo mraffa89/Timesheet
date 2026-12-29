@@ -3,6 +3,15 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '2.3.6',
+    date: '29/12/2026',
+    title: 'Estado "Asaas Conciliado" (desabilitado) quando todas as despesas forem conciliadas ou ignoradas',
+    changes: [
+      'Itens ignorados na conciliação atualizam o contador de pendentes em tempo real e deixam de contar no botão "Importar do Asaas".',
+      'Quando não restarem despesas pendentes no período selecionado, o botão passa automaticamente para "✓ Asaas Conciliado" (não clicável).'
+    ]
+  },
+  {
     version: '2.3.5',
     date: '29/12/2026',
     title: 'Melhorias na Conciliação Asaas: Edição em Lote, Vínculo de Duplicidade, Ordenação e Taxas',

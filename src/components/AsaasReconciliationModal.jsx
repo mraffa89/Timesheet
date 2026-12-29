@@ -238,7 +238,8 @@ export default function AsaasReconciliationModal({
   onConfirmExpenses,
   onConfirmRevenues,
   onLinkExpense,
-  onLinkRevenue
+  onLinkRevenue,
+  onPendingCountChange
 }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -416,15 +417,23 @@ export default function AsaasReconciliationModal({
 
     const selectedRows = visible.filter(r => r.selected && !ignoredIds.includes(r.id));
     const selectedTotal = selectedRows.reduce((acc, r) => acc + r.absValue, 0);
+    const activePendingCount = rows.filter(r => !ignoredIds.includes(r.id)).length;
 
     return {
       alreadyImportedCount,
       ignoredCount,
+      activePendingCount,
       visible,
       selectedRows,
       selectedTotal
     };
   }, [rawTransactions, rows, ignoredIds, showIgnored, hideSmallFees, isExpenses, existingExpenseTxIds, existingRevenueTxIds, sortBy, sortDir, clients]);
+
+  useEffect(() => {
+    if (isOpen && !loading && onPendingCountChange) {
+      onPendingCountChange(stats.activePendingCount);
+    }
+  }, [isOpen, loading, stats.activePendingCount, onPendingCountChange]);
 
   const handleSortColumn = (col) => {
     if (sortBy === col) {
