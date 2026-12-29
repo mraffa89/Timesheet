@@ -93,6 +93,7 @@ import {
   getAsaasServerConfig,
   saveAsaasServerConfig,
   fetchAsaasAccountFiscalInfo,
+  syncAsaasSnapshotIfNeeded,
   parseIssRate,
   formatIssRatePtBr
 } from './utils/asaasIntegration';
@@ -889,6 +890,12 @@ function App() {
       }
     } catch (_) {}
   };
+
+  // Sincronização automática do Asaas ao acessar o sistema (alimenta Dashboard, Financeiro e alertas em segundo plano)
+  useEffect(() => {
+    if (!userSession || userSession.role === 'Freelancer' || !asaasServerInfo?.configured) return;
+    syncAsaasSnapshotIfNeeded({ force: false }).catch(() => {});
+  }, [userSession, asaasServerInfo?.configured]);
 
   const refreshIntegrationsStatus = async (force = false) => {
     setIsCheckingIntegrations(true);

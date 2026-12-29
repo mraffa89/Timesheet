@@ -26,7 +26,10 @@ import {
 import ClientModal from './ClientModal';
 import PrivacyToggle from './PrivacyToggle';
 import ExtraRevenueModal, { DEFAULT_REVENUE_CATEGORIES } from './ExtraRevenueModal';
-import { fetchAsaasFinancialSnapshot } from '../utils/asaasIntegration';
+import {
+  syncAsaasSnapshotIfNeeded,
+  ASAAS_SNAPSHOT_UPDATED_EVENT
+} from '../utils/asaasIntegration';
 import { computeFinancialMonthSummary, FINANCIAL_SNAPSHOT_CACHE_KEY } from '../utils/financialMetrics';
 
 const EXTRA_REVENUE_CATEGORIES = [
@@ -112,17 +115,19 @@ export default function Dashboard({
   });
 
   useEffect(() => {
+    const onSnapshotUpdated = (ev) => {
+      if (ev?.detail) setFinancialSnapshot(ev.detail);
+    };
+    window.addEventListener(ASAAS_SNAPSHOT_UPDATED_EVENT, onSnapshotUpdated);
+    return () => window.removeEventListener(ASAAS_SNAPSHOT_UPDATED_EVENT, onSnapshotUpdated);
+  }, []);
+
+  useEffect(() => {
     if (!asaasConfigured) return;
-    if (financialSnapshot && (financialSnapshot.monthsPastLoaded || 0) >= 14) return;
     let cancelled = false;
-    fetchAsaasFinancialSnapshot({ monthsPast: 14, monthsFuture: 12 })
-      .then(data => {
-        if (cancelled) return;
-        const stamped = { ...data, monthsPastLoaded: 14 };
-        setFinancialSnapshot(stamped);
-        try {
-          localStorage.setItem(FINANCIAL_SNAPSHOT_CACHE_KEY, JSON.stringify(stamped));
-        } catch (_) {}
+    syncAsaasSnapshotIfNeeded({ force: false })
+      .then(stamped => {
+        if (!cancelled && stamped) setFinancialSnapshot(stamped);
       })
       .catch(() => {});
     return () => { cancelled = true; };

@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '2.3.1',
+    date: '29/12/2026',
+    title: 'Sincronização Automática do Asaas no Acesso, Assinaturas Inativas/Expiradas e Ajuste de Parcelas na Renovação',
+    changes: [
+      'Sincronização automática do Asaas ao acessar o sistema (com deduplicação em voo e atualização em tempo real do Dashboard e Financeiro sem precisar clicar em "Sincronizar Asaas").',
+      'Busca de assinaturas INACTIVE além de EXPIRED (últimos 90 dias) usando a data da última cobrança quando o Asaas omite endDate/nextDueDate, garantindo alertas de renovação no topo e exibição no radar de receitas que saíram.',
+      'Assistente de renovação preserva contratos de 12 meses (quando a assinatura anterior tinha 11 parcelas após 1ª fatura avulsa) e exibe exatamente quantas parcelas serão criadas na assinatura Asaas.'
+    ]
+  },
+  {
     version: '2.3.0',
     date: '29/12/2026',
     title: 'Conciliação do Extrato Asaas (Despesas e Entradas Avulsas), Parcela da Assinatura e Radar de Saídas',

@@ -8,6 +8,10 @@ export function getAsaasBaseUrl() {
   return '/api/asaas/proxy';
 }
 
+export const ASAAS_SNAPSHOT_CACHE_KEY = 'raffa_asaas_financial_snapshot_v1';
+export const ASAAS_SNAPSHOT_UPDATED_EVENT = 'raffa:asaas-snapshot-updated';
+let _inFlightSnapshotPromise = null;
+
 function asaasBackendFetch(pathOrUrl, options = {}) {
   const url = pathOrUrl.startsWith('/api/') ? pathOrUrl : `${getAsaasBaseUrl()}${pathOrUrl}`;
   return fetch(url, {
@@ -1270,23 +1274,14 @@ export async function fetchAsaasFinancialSnapshot({ monthsPast = 14, monthsFutur
   const startStr = `${startDateObj.getFullYear()}-${String(startDateObj.getMonth() + 1).padStart(2, '0')}-01`;
   const endStr = `${endDateObj.getFullYear()}-${String(endDateObj.getMonth() + 1).padStart(2, '0')}-${String(endDateObj.getDate()).padStart(2, '0')}`;
 
-  // 1. Busca em paralelo: clientes, assinaturas ativas, assinaturas encerradas/expiradas recentes e cobranças do período (até 3000)
-  const [customersRaw, activeSubsRaw, expiredSubsRaw, paymentsRaw] = await Promise.all([
+  // 1. Busca em paralelo: clientes, assinaturas ativas, expiradas, inativas e cobranças do período (até 3000)
+  const [customersRaw, activeSubsRaw, expiredSubsRaw, inactiveSubsRaw, paymentsRaw] = await Promise.all([
     fetchPaginated('/customers', 800),
     fetchPaginated('/subscriptions?status=ACTIVE', 500),
     fetchPaginated('/subscriptions?status=EXPIRED', 200).catch(() => []),
+    fetchPaginated('/subscriptions?status=INACTIVE', 200).catch(() => []),
     fetchPaginated(`/payments?dueDate[ge]=${startStr}&dueDate[le]=${endStr}`, 3000)
   ]);
-
-  // Mantém assinaturas EXPIRED apenas se encerraram recentemente (últimos 60 dias) para alertar caso não tenham sido renovadas
-  const cutoffExpired = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 60);
-  const cutoffStr = `${cutoffExpired.getFullYear()}-${String(cutoffExpired.getMonth() + 1).padStart(2, '0')}-${String(cutoffExpired.getDate()).padStart(2, '0')}`;
-  const recentExpiredSubs = (expiredSubsRaw || []).filter(s => {
-    const ref = s.endDate || s.nextDueDate || '';
-    return ref && ref >= cutoffStr;
-  });
-
-  const subscriptionsRaw = [...activeSubsRaw, ...recentExpiredSubs];
 
   const customersMap = {};
   customersRaw.forEach(c => {
@@ -1319,13 +1314,38 @@ export async function fetchAsaasFinancialSnapshot({ monthsPast = 14, monthsFutur
       invoiceUrl: p.invoiceUrl || p.bankSlipUrl || ''
     }));
 
+  // Mapeia a maior data de vencimento conhecida por assinatura (crucial quando Asaas limpa endDate/nextDueDate ao encerrar)
+  const lastPaymentDueDateBySub = new Map();
+  validPayments.forEach(p => {
+    if (!p.subscription || !p.dueDate) return;
+    const prev = lastPaymentDueDateBySub.get(p.subscription);
+    if (!prev || p.dueDate > prev) {
+      lastPaymentDueDateBySub.set(p.subscription, p.dueDate);
+    }
+  });
+
+  // Mantém assinaturas EXPIRED ou INACTIVE encerradas nos últimos 90 dias para alertar caso não tenham sido renovadas
+  const cutoffEnded = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 90);
+  const cutoffStr = `${cutoffEnded.getFullYear()}-${String(cutoffEnded.getMonth() + 1).padStart(2, '0')}-${String(cutoffEnded.getDate()).padStart(2, '0')}`;
+  const seenSubIds = new Set(activeSubsRaw.map(s => s.id));
+  const recentEndedSubs = [...(expiredSubsRaw || []), ...(inactiveSubsRaw || [])].filter(s => {
+    if (!s?.id || seenSubIds.has(s.id)) return false;
+    const ref = s.endDate || s.nextDueDate || lastPaymentDueDateBySub.get(s.id) || '';
+    if (!ref || ref < cutoffStr) return false;
+    seenSubIds.add(s.id);
+    return true;
+  });
+
+  const subscriptionsRaw = [...activeSubsRaw, ...recentEndedSubs];
+
   // 2. Para assinaturas ativas com maxPayments e sem endDate, consulta o totalCount de cobranças já geradas
   // para calcular com precisão quantas parcelas restam e a data estimada de término do contrato.
   const enrichedSubscriptions = await Promise.all(
     subscriptionsRaw.map(async (sub) => {
       let generatedPaymentsCount = null;
       let remainingPayments = null;
-      let computedEndDate = sub.endDate || null;
+      const lastPaymentDueDate = lastPaymentDueDateBySub.get(sub.id) || null;
+      let computedEndDate = sub.endDate || (sub.status !== 'ACTIVE' ? (lastPaymentDueDate || sub.nextDueDate || null) : null);
 
       if (sub.maxPayments && Number(sub.maxPayments) > 0) {
         try {
@@ -1365,6 +1385,7 @@ export async function fetchAsaasFinancialSnapshot({ monthsPast = 14, monthsFutur
         nextDueDate: sub.nextDueDate || '',
         endDate: sub.endDate || null,
         computedEndDate,
+        lastPaymentDueDate,
         maxPayments: sub.maxPayments ? Number(sub.maxPayments) : null,
         generatedPaymentsCount,
         remainingPayments,
@@ -1383,6 +1404,48 @@ export async function fetchAsaasFinancialSnapshot({ monthsPast = 14, monthsFutur
     subscriptions: enrichedSubscriptions,
     payments: validPayments
   };
+}
+
+/**
+ * Sincronização automática compartilhada (stale-while-revalidate) com deduplicação em voo.
+ * Garante que Dashboard, Financeiro e alertas atualizem automaticamente no acesso ao sistema.
+ */
+export async function syncAsaasSnapshotIfNeeded({ force = false, maxAgeMs = 3 * 60 * 1000, monthsPast = 14, monthsFuture = 12 } = {}) {
+  if (!force) {
+    try {
+      const raw = localStorage.getItem(ASAAS_SNAPSHOT_CACHE_KEY);
+      if (raw) {
+        const cached = JSON.parse(raw);
+        const syncedMs = cached?.syncedAt ? Date.parse(cached.syncedAt) : 0;
+        const isFresh = syncedMs > 0 && (Date.now() - syncedMs) < maxAgeMs;
+        if (isFresh && (cached.monthsPastLoaded || 0) >= monthsPast) {
+          return cached;
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (_inFlightSnapshotPromise) {
+    return _inFlightSnapshotPromise;
+  }
+
+  _inFlightSnapshotPromise = (async () => {
+    try {
+      const data = await fetchAsaasFinancialSnapshot({ monthsPast, monthsFuture });
+      const stamped = { ...data, monthsPastLoaded: monthsPast };
+      try {
+        localStorage.setItem(ASAAS_SNAPSHOT_CACHE_KEY, JSON.stringify(stamped));
+      } catch (_) {}
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(ASAAS_SNAPSHOT_UPDATED_EVENT, { detail: stamped }));
+      }
+      return stamped;
+    } finally {
+      _inFlightSnapshotPromise = null;
+    }
+  })();
+
+  return _inFlightSnapshotPromise;
 }
 
 /**

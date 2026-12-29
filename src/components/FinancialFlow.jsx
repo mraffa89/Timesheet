@@ -30,7 +30,8 @@ import {
   ArrowDownUp
 } from 'lucide-react';
 import {
-  fetchAsaasFinancialSnapshot,
+  syncAsaasSnapshotIfNeeded,
+  ASAAS_SNAPSHOT_UPDATED_EVENT,
   advanceDateByAsaasCycle,
   fetchLatestIpca12m,
   renewAsaasSubscription
@@ -377,17 +378,12 @@ export default function FinancialFlow({
   const excludedSubSet = useMemo(() => new Set(excludedProjectionSubs || []), [excludedProjectionSubs]);
   const cancelledSubSet = useMemo(() => new Set(cancelledSubs || []), [cancelledSubs]);
 
-  const handleSyncAsaas = async () => {
+  const handleSyncAsaas = async (force = true) => {
     setIsSyncing(true);
     setSyncError('');
     try {
-      // Busca últimos 14 meses (ano inteiro + margem) e próximos 12 meses para análises anuais precisas
-      const data = await fetchAsaasFinancialSnapshot({ monthsPast: 14, monthsFuture: 12 });
-      const stamped = { ...data, monthsPastLoaded: 14 };
-      setSnapshot(stamped);
-      try {
-        localStorage.setItem(SNAPSHOT_CACHE_KEY, JSON.stringify(stamped));
-      } catch (_) {}
+      const stamped = await syncAsaasSnapshotIfNeeded({ force });
+      if (stamped) setSnapshot(stamped);
     } catch (err) {
       setSyncError(err.message || 'Erro ao sincronizar dados financeiros do Asaas.');
     } finally {
@@ -396,9 +392,17 @@ export default function FinancialFlow({
   };
 
   useEffect(() => {
-    // Se não há snapshot ou se o snapshot antigo foi salvo com janela curta (< 14 meses), sincroniza automaticamente
-    if (hasAsaasToken && (!snapshot || (snapshot.monthsPastLoaded || 0) < 14) && !isSyncing) {
-      handleSyncAsaas();
+    const onSnapshotUpdated = (ev) => {
+      if (ev?.detail) setSnapshot(ev.detail);
+    };
+    window.addEventListener(ASAAS_SNAPSHOT_UPDATED_EVENT, onSnapshotUpdated);
+    return () => window.removeEventListener(ASAAS_SNAPSHOT_UPDATED_EVENT, onSnapshotUpdated);
+  }, []);
+
+  useEffect(() => {
+    // Sincroniza automaticamente ao abrir a aba (se cache ausente ou com mais de 3 min)
+    if (hasAsaasToken && !isSyncing) {
+      handleSyncAsaas(false);
     }
   }, [hasAsaasToken]);
 
@@ -441,9 +445,12 @@ export default function FinancialFlow({
     return `${formatMonthLabelPT(first, true)} até ${formatMonthLabelPT(last, true)} (${activePeriodMonths.length} meses)`;
   }, [periodFilter, customDateRange, activePeriodMonths]);
 
-  // União de todos os meses que precisamos calcular (gráfico + período filtrado)
+  // União de todos os meses que precisamos calcular (gráfico + período filtrado + mês anterior para radar de saídas)
   const allComputedMonthKeys = useMemo(() => {
     const set = new Set([...chartMonthKeys, ...activePeriodMonths]);
+    if (activePeriodMonths.length === 1) {
+      set.add(addMonthsYm(activePeriodMonths[0], -1));
+    }
     return Array.from(set).sort();
   }, [chartMonthKeys, activePeriodMonths]);
 
@@ -469,7 +476,7 @@ export default function FinancialFlow({
         mrr += (parseFloat(sub.value) || 0) * cycleMultiplier;
       }
 
-      const endDateRef = sub.endDate || sub.computedEndDate || (sub.status === 'EXPIRED' ? sub.nextDueDate : null) || null;
+      const endDateRef = sub.endDate || sub.computedEndDate || (sub.status !== 'ACTIVE' ? (sub.lastPaymentDueDate || sub.nextDueDate) : null) || null;
       const daysUntilEnd = endDateRef ? getDaysUntil(endDateRef) : null;
 
       // Verifica se o cliente JÁ tem outra assinatura ACTIVE mais nova/posterior (ou seja, já foi renovada!)
@@ -943,9 +950,11 @@ export default function FinancialFlow({
     if (!prevBucket || !Array.isArray(prevBucket.items) || prevBucket.items.length === 0) return [];
 
     const activeCurKeys = new Set();
+    const activeCurNames = new Set();
     (curBucket?.items || []).forEach(item => {
       if ((parseFloat(item.value) || 0) > 0) {
-        activeCurKeys.add(item.customer || item.customerName);
+        if (item.customer) activeCurKeys.add(item.customer);
+        if (item.customerName) activeCurNames.add(normalizeTextKey(item.customerName));
       }
     });
 
@@ -954,7 +963,8 @@ export default function FinancialFlow({
       const val = parseFloat(item.value) || 0;
       if (val <= 0) return;
       const key = item.customer || item.customerName;
-      if (activeCurKeys.has(key)) return;
+      const normName = normalizeTextKey(item.customerName);
+      if ((item.customer && activeCurKeys.has(item.customer)) || (normName && activeCurNames.has(normName))) return;
       if (!prevMap.has(key)) {
         prevMap.set(key, {
           customerId: item.customer,
@@ -1051,7 +1061,9 @@ export default function FinancialFlow({
     setRenewCustomValueEdited(false);
     setRenewFirstDescEdited(false);
     setRenewExtraPct('0');
-    setRenewPaymentsCount(String(sub.maxPayments || 12));
+    // Se a assinatura anterior tinha 11 parcelas (padrão de renovação 1 avulsa + 11 na assinatura), sugere 12 no total novamente
+    const suggestedCount = sub.maxPayments === 11 ? 12 : (sub.maxPayments || 12);
+    setRenewPaymentsCount(String(suggestedCount));
     setRenewCycle(sub.cycle || 'MONTHLY');
     setRenewBillingType(sub.billingType || 'BOLETO');
     setRenewStandardDesc(sub.description || 'Prestação de Serviços Mensal');
@@ -2151,11 +2163,11 @@ export default function FinancialFlow({
 
         {/* ABA 1: Receitas do Período */}
         {activeSubTab === 'month' && (
-          filteredPeriodItems.length === 0 ? (
+          filteredPeriodItems.length === 0 && exitedFromPrevMonth.length === 0 ? (
             <div className="py-10 text-center text-xs text-gray-400">
               {snapshot
                 ? 'Nenhuma cobrança ou projeção encontrada para os filtros selecionados.'
-                : 'Clique em "Sincronizar Asaas" para carregar seu fluxo de caixa.'}
+                : 'Sincronizando fluxo de caixa com o Asaas...'}
             </div>
           ) : monthViewMode === 'clients' ? (
             <div className="flex flex-col gap-2.5">
@@ -2172,7 +2184,7 @@ export default function FinancialFlow({
                         <span
                           key={lbl}
                           className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono"
-                          title="Número da parcela / cobrança na assinatura Asaas"
+                          title={`Parcela ${lbl} cadastrada nesta assinatura no Asaas`}
                         >
                           {lbl}
                         </span>
@@ -2948,6 +2960,13 @@ export default function FinancialFlow({
                     className="border border-gray-200 rounded-lg p-2 bg-white font-bold focus:outline-none focus:border-gray-900"
                     required
                   />
+                  <span className="text-[10px] text-gray-500">
+                    {Number(renewPaymentsCount) > 1
+                      ? `Cria 1ª fatura avulsa + assinatura com ${Number(renewPaymentsCount) - 1} parcelas no Asaas.`
+                      : Number(renewPaymentsCount) === 1
+                        ? 'Cria apenas 1 fatura avulsa (sem assinatura recorrente).'
+                        : 'Cria 1ª fatura avulsa + assinatura contínua (sem data de término).'}
+                  </span>
                 </div>
               </div>
 
