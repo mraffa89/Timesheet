@@ -168,6 +168,8 @@ export function computeFinancialMonthSummary({
   if (includeExtraRevenues && Array.isArray(extraRevenues)) {
     extraRevenues.forEach(rev => {
       if (!isRevenueActiveInMonth(rev, monthKey)) return;
+      // Se esta projeção já foi conciliada com um pagamento real do Asaas neste mês, não soma em duplicidade
+      if (rev.reconciledMonths && rev.reconciledMonths[monthKey]) return;
       const val = parseFloat(rev.amount) || 0;
       if (val <= 0) return;
       extra += val;

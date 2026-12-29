@@ -3,6 +3,16 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '2.3.3',
+    date: '29/12/2026',
+    title: 'Conciliação entre Projeções Manuais (Receitas Extras) e Cobranças Reais do Asaas',
+    changes: [
+      'Detecção automática de duplicidade quando uma cobrança real do Asaas (mesmo em nome de outro pagador) coincide com uma Receita Extra projetada no mês, oferecendo conciliação em 1 clique.',
+      'Ao conciliar, a projeção manual daquele mês é baixada (sem duplicar no total do Financeiro nem do Dashboard) e o pagamento real do Asaas passa a compor o cliente vinculado com a etiqueta "Conciliado (via Pagador)" e opção de desfazer.',
+      'Botão manual "Conciliar" disponível também dentro do modal de Detalhes do Cliente para vincular qualquer projeção a uma cobrança real mesmo quando houver pequena diferença de valor.'
+    ]
+  },
+  {
     version: '2.3.2',
     date: '29/12/2026',
     title: 'Correção de Renovação e Radar de Saídas para Clientes com Múltiplas Assinaturas',

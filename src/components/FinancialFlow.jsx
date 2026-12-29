@@ -284,6 +284,8 @@ export default function FinancialFlow({
   const [isExtraRevenueModalOpen, setIsExtraRevenueModalOpen] = useState(false);
   const [reconcileModalMode, setReconcileModalMode] = useState(null); // null | 'expenses' | 'revenues'
   const [showExitedPrevMonth, setShowExitedPrevMonth] = useState(true);
+  const [reconcilingExtraItemId, setReconcilingExtraItemId] = useState(null);
+  const [selectedPaymentToReconcile, setSelectedPaymentToReconcile] = useState('');
   const nowObj = useMemo(() => new Date(), []);
   const currentYear = nowObj.getFullYear();
   const currentMonthKey = `${currentYear}-${String(nowObj.getMonth() + 1).padStart(2, '0')}`;
@@ -570,6 +572,40 @@ export default function FinancialFlow({
       };
     });
 
+    // Mapeia clientes locais -> Asaas e conciliações já vinculadas (projeção manual <-> pagamento real Asaas)
+    const customersMap = snapshot?.customersMap || {};
+    const localClientToAsaasMap = new Map();
+    (clients || []).forEach(c => {
+      const matchedId = resolveAsaasCustomerId(c, customersMap);
+      if (matchedId) localClientToAsaasMap.set(c.id, matchedId);
+    });
+
+    const reconciledPaymentOverrideMap = new Map();
+    if (Array.isArray(extraRevenues)) {
+      extraRevenues.forEach(rev => {
+        if (!rev?.reconciledMonths || typeof rev.reconciledMonths !== 'object') return;
+        const localClient = (clients || []).find(c => c.id === rev.clientId);
+        const matchedAsaasId = localClient ? localClientToAsaasMap.get(localClient.id) : null;
+        const asaasCust = matchedAsaasId ? customersMap[matchedAsaasId] : null;
+        const targetCustomerId = matchedAsaasId || (rev.clientId ? `local-${rev.clientId}` : null);
+        const targetCustomerName = asaasCust?.name || localClient?.name || null;
+        const targetCustomerCnpj = asaasCust?.cpfCnpj || localClient?.cnpj || '';
+
+        Object.entries(rev.reconciledMonths).forEach(([recYm, recInfo]) => {
+          if (recInfo?.paymentId) {
+            reconciledPaymentOverrideMap.set(recInfo.paymentId, {
+              extraRevenueId: rev.id,
+              extraDescription: rev.description,
+              monthKey: recYm,
+              targetCustomerId,
+              targetCustomerName,
+              targetCustomerCnpj
+            });
+          }
+        });
+      });
+    }
+
     // Rastreia cobranças já emitidas por assinatura e por cliente+mês para evitar duplicar quando houver renovação
     const emittedSubMonths = new Set();
     const emittedCustomerFutureMonths = new Set();
@@ -586,7 +622,22 @@ export default function FinancialFlow({
 
       const val = parseFloat(p.value) || 0;
       const bucket = map[ym];
-      bucket.items.push({ ...p, monthKey: ym, source: 'payment' });
+      const recOverride = reconciledPaymentOverrideMap.get(p.id);
+      const itemObj = recOverride && recOverride.targetCustomerId
+        ? {
+            ...p,
+            customer: recOverride.targetCustomerId,
+            customerName: recOverride.targetCustomerName || p.customerName,
+            customerCnpj: recOverride.targetCustomerCnpj || p.customerCnpj,
+            originalPayerName: p.customerName,
+            reconciledFromExtraId: recOverride.extraRevenueId,
+            reconciledMonthKey: recOverride.monthKey || ym,
+            monthKey: ym,
+            source: 'payment'
+          }
+        : { ...p, monthKey: ym, source: 'payment' };
+
+      bucket.items.push(itemObj);
 
       if (RECEIVED_STATUSES.includes(p.status)) {
         bucket.received += val;
@@ -700,17 +751,12 @@ export default function FinancialFlow({
     });
 
     // 3. Receitas Extras locais (unificadas ao cliente Asaas quando houver correspondência por ID/CNPJ/Nome)
-    const customersMap = snapshot?.customersMap || {};
-    const localClientToAsaasMap = new Map();
-    (clients || []).forEach(c => {
-      const matchedId = resolveAsaasCustomerId(c, customersMap);
-      if (matchedId) localClientToAsaasMap.set(c.id, matchedId);
-    });
-
     if (includeExtraRevenues && Array.isArray(extraRevenues)) {
       allComputedMonthKeys.forEach(ym => {
         extraRevenues.forEach(rev => {
           if (!isRevenueActiveInMonth(rev, ym)) return;
+          // Se esta projeção já foi conciliada com uma cobrança real do Asaas neste mês, não duplica
+          if (rev.reconciledMonths && rev.reconciledMonths[ym]) return;
           const val = parseFloat(rev.amount) || 0;
           if (val <= 0) return;
           const localClient = clients.find(c => c.id === rev.clientId);
@@ -719,6 +765,7 @@ export default function FinancialFlow({
           map[ym].extra += val;
           map[ym].items.push({
             id: `extra-${rev.id}-${ym}`,
+            extraRevenueId: rev.id,
             customer: matchedAsaasId || `local-${rev.clientId}`,
             customerName: asaasCust?.name || localClient?.name || 'Cliente Local',
             customerCnpj: asaasCust?.cpfCnpj || localClient?.cnpj || '',
@@ -1086,6 +1133,60 @@ export default function FinancialFlow({
     () => new Set((snapshot?.payments || []).map(p => p.id).filter(Boolean)),
     [snapshot]
   );
+
+  // Detecta automaticamente possíveis duplicidades entre projeções manuais (Receitas Extras) e cobranças reais do Asaas no mesmo mês
+  const projectionReconciliationSuggestions = useMemo(() => {
+    const items = activePeriodData.items || [];
+    const extraItems = items.filter(i => i.source === 'extra_revenue' && i.subSource !== 'local_fixed' && i.extraRevenueId);
+    const realPayments = items.filter(i => i.source === 'payment' && !i.reconciledFromExtraId && !i.subscription);
+    if (extraItems.length === 0 || realPayments.length === 0) return [];
+
+    const suggestions = [];
+    const usedPayments = new Set();
+    extraItems.forEach(ex => {
+      const match = realPayments.find(p =>
+        !usedPayments.has(p.id) &&
+        p.monthKey === ex.monthKey &&
+        Math.abs((parseFloat(p.value) || 0) - (parseFloat(ex.value) || 0)) <= 1.0
+      );
+      if (match) {
+        usedPayments.add(match.id);
+        suggestions.push({
+          id: `${ex.extraRevenueId}__${match.id}`,
+          extraItem: ex,
+          paymentItem: match
+        });
+      }
+    });
+    return suggestions;
+  }, [activePeriodData.items]);
+
+  const handleReconcileExtraWithPayment = (extraRevenueId, monthKey, paymentItem) => {
+    if (!onUpdateExtraRevenue || !extraRevenueId || !monthKey || !paymentItem?.id) return;
+    const rev = (extraRevenues || []).find(r => r.id === extraRevenueId);
+    if (!rev) return;
+    const nextReconciled = {
+      ...(rev.reconciledMonths || {}),
+      [monthKey]: {
+        paymentId: paymentItem.id,
+        payerName: paymentItem.originalPayerName || paymentItem.customerName || '',
+        value: parseFloat(paymentItem.value) || 0,
+        reconciledAt: new Date().toISOString()
+      }
+    };
+    onUpdateExtraRevenue({ ...rev, reconciledMonths: nextReconciled });
+    setReconcilingExtraItemId(null);
+    setSelectedPaymentToReconcile('');
+  };
+
+  const handleUndoReconcileExtra = (extraRevenueId, monthKey) => {
+    if (!onUpdateExtraRevenue || !extraRevenueId || !monthKey) return;
+    const rev = (extraRevenues || []).find(r => r.id === extraRevenueId);
+    if (!rev || !rev.reconciledMonths?.[monthKey]) return;
+    const nextReconciled = { ...rev.reconciledMonths };
+    delete nextReconciled[monthKey];
+    onUpdateExtraRevenue({ ...rev, reconciledMonths: nextReconciled });
+  };
 
   // Modal de detalhes do cliente (respeita o período filtrado por padrão, com opção de ver histórico completo)
   useEffect(() => {
@@ -2228,7 +2329,43 @@ export default function FinancialFlow({
 
         {/* ABA 1: Receitas do Período */}
         {activeSubTab === 'month' && (
-          filteredPeriodItems.length === 0 && exitedFromPrevMonth.length === 0 ? (
+          <div className="flex flex-col gap-3">
+            {/* Alerta inteligente de possível duplicidade entre Projeção Manual e Cobrança Real do Asaas */}
+            {projectionReconciliationSuggestions.length > 0 && onUpdateExtraRevenue && (
+              <div className="bg-indigo-50/90 border border-indigo-200 rounded-xl p-3.5 flex flex-col gap-2 text-xs">
+                <div className="flex items-center gap-2 font-bold text-indigo-950">
+                  <AlertTriangle size={15} className="text-indigo-600 shrink-0" />
+                  <span>
+                    {projectionReconciliationSuggestions.length === 1
+                      ? 'Possível duplicidade entre Projeção Manual e Cobrança Asaas detectada:'
+                      : `${projectionReconciliationSuggestions.length} possíveis duplicidades entre Projeção Manual e Cobrança Asaas detectadas:`}
+                  </span>
+                </div>
+                {projectionReconciliationSuggestions.map(sug => (
+                  <div
+                    key={sug.id}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white border border-indigo-100 rounded-lg px-3 py-2"
+                  >
+                    <div className="text-gray-700 leading-snug">
+                      <strong className="text-gray-950 privacy-client">{sug.paymentItem.customerName}</strong>{' '}
+                      (<span className="font-bold text-emerald-700 privacy-money">{formatCurrency(sug.paymentItem.value)}</span> no Asaas)
+                      tem o mesmo valor da projeção de{' '}
+                      <strong className="text-gray-950 privacy-client">{sug.extraItem.customerName}</strong>{' '}
+                      (<span className="text-gray-500">{sug.extraItem.description}</span>).
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleReconcileExtraWithPayment(sug.extraItem.extraRevenueId, sug.extraItem.monthKey, sug.paymentItem)}
+                      className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold shrink-0 cursor-pointer"
+                    >
+                      Conciliar e remover duplicidade
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {filteredPeriodItems.length === 0 && exitedFromPrevMonth.length === 0 ? (
             <div className="py-10 text-center text-xs text-gray-400">
               {snapshot
                 ? 'Nenhuma cobrança ou projeção encontrada para os filtros selecionados.'
@@ -2403,7 +2540,8 @@ export default function FinancialFlow({
                 </tbody>
               </table>
             </div>
-          )
+          )}
+          </div>
         )}
 
         {/* ABA 2: Assinaturas Ativas & Renovações */}
@@ -3399,36 +3537,110 @@ export default function FinancialFlow({
               <div className="max-h-60 overflow-y-auto border border-gray-200 rounded-xl divide-y divide-gray-100">
                 {selectedCustomerDetail.items.map(item => {
                   const badge = getStatusBadge(item);
+                  const isManualExtra = item.source === 'extra_revenue' && item.subSource !== 'local_fixed' && item.extraRevenueId;
+                  const monthPaymentCandidates = isManualExtra
+                    ? (monthlyDataMap[item.monthKey]?.items || [])
+                        .filter(p => p.source === 'payment' && !p.reconciledFromExtraId)
+                        .sort((a, b) => Math.abs(a.value - item.value) - Math.abs(b.value - item.value))
+                    : [];
+
                   return (
-                    <div key={item.id} className="p-3 flex items-center justify-between gap-3 text-xs hover:bg-gray-50/70">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-mono font-bold text-gray-700">{formatDateBr(item.dueDate)}</span>
-                          {item.subInstallmentLabel && (
-                            <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold font-mono bg-indigo-50 text-indigo-700 border border-indigo-200">
-                              {item.subInstallmentLabel}
+                    <div key={item.id} className="p-3 flex flex-col gap-2 text-xs hover:bg-gray-50/70">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-mono font-bold text-gray-700">{formatDateBr(item.dueDate)}</span>
+                            {item.subInstallmentLabel && (
+                              <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold font-mono bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                {item.subInstallmentLabel}
+                              </span>
+                            )}
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.className}`}>
+                              {badge.label}
                             </span>
-                          )}
-                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.className}`}>
-                            {badge.label}
-                          </span>
+                            {item.originalPayerName && item.reconciledFromExtraId && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                Conciliado (via {item.originalPayerName})
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-gray-600 truncate mt-0.5">{item.description}</p>
                         </div>
-                        <p className="text-gray-600 truncate mt-0.5">{item.description}</p>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-black text-gray-950 privacy-money">{formatCurrency(item.value)}</span>
+                          {isManualExtra && onUpdateExtraRevenue && monthPaymentCandidates.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (reconcilingExtraItemId === item.id) {
+                                  setReconcilingExtraItemId(null);
+                                } else {
+                                  setReconcilingExtraItemId(item.id);
+                                  setSelectedPaymentToReconcile(monthPaymentCandidates[0]?.id || '');
+                                }
+                              }}
+                              className="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[10px] font-bold cursor-pointer"
+                              title="Vincular esta projeção a uma cobrança real do Asaas para evitar duplicidade"
+                            >
+                              Conciliar
+                            </button>
+                          )}
+                          {item.reconciledFromExtraId && onUpdateExtraRevenue && (
+                            <button
+                              type="button"
+                              onClick={() => handleUndoReconcileExtra(item.reconciledFromExtraId, item.reconciledMonthKey || item.monthKey)}
+                              className="px-2 py-1 bg-gray-100 hover:bg-red-50 text-gray-600 hover:text-red-700 border border-gray-200 rounded-lg text-[10px] font-semibold cursor-pointer"
+                              title="Desfazer conciliação e restaurar a projeção"
+                            >
+                              Desfazer
+                            </button>
+                          )}
+                          {item.invoiceUrl && (
+                            <a
+                              href={item.invoiceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="p-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg"
+                              title="Abrir fatura no Asaas"
+                            >
+                              <ExternalLink size={13} />
+                            </a>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-center gap-3 shrink-0">
-                        <span className="font-black text-gray-950 privacy-money">{formatCurrency(item.value)}</span>
-                        {item.invoiceUrl && (
-                          <a
-                            href={item.invoiceUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="p-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg"
-                            title="Abrir fatura no Asaas"
+
+                      {reconcilingExtraItemId === item.id && (
+                        <div className="flex flex-wrap items-center gap-2 bg-indigo-50/70 border border-indigo-200 rounded-lg p-2.5">
+                          <select
+                            value={selectedPaymentToReconcile}
+                            onChange={(e) => setSelectedPaymentToReconcile(e.target.value)}
+                            className="flex-1 min-w-[200px] border border-indigo-200 rounded-md px-2 py-1.5 bg-white text-[11px] font-medium text-gray-800"
                           >
-                            <ExternalLink size={13} />
-                          </a>
-                        )}
-                      </div>
+                            {monthPaymentCandidates.map(p => (
+                              <option key={p.id} value={p.id}>
+                                {formatDateBr(p.dueDate)} • {p.customerName} — {formatCurrency(p.value)} ({p.description?.slice(0, 35)})
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const chosen = monthPaymentCandidates.find(p => p.id === selectedPaymentToReconcile);
+                              if (chosen) handleReconcileExtraWithPayment(item.extraRevenueId, item.monthKey, chosen);
+                            }}
+                            className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-md text-[11px] font-bold cursor-pointer"
+                          >
+                            Confirmar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setReconcilingExtraItemId(null)}
+                            className="px-2 py-1.5 bg-white border border-gray-200 text-gray-600 rounded-md text-[11px] font-semibold cursor-pointer"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
