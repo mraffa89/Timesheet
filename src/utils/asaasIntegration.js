@@ -1503,3 +1503,70 @@ export async function renewAsaasSubscription({
   };
 }
 
+/**
+ * Busca o extrato financeiro da conta Asaas (entradas avulsas e saídas/despesas)
+ * via GET /v3/financialTransactions encapsulado pelo proxy backend-only.
+ */
+export async function fetchAsaasFinancialTransactions({ startDate, finishDate, maxPages = 10 } = {}) {
+  const baseUrl = getAsaasBaseUrl();
+  const limit = 100;
+  let offset = 0;
+  let hasMore = true;
+  let page = 0;
+  const all = [];
+
+  while (hasMore && page < maxPages) {
+    const params = new URLSearchParams();
+    params.set('limit', String(limit));
+    params.set('offset', String(offset));
+    if (startDate) params.set('startDate', startDate);
+    if (finishDate) params.set('finishDate', finishDate);
+
+    const res = await asaasBackendFetch(`${baseUrl}/financialTransactions?${params.toString()}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' }
+    });
+
+    if (!res.ok) {
+      let errMsg = `Erro HTTP ${res.status} ao consultar extrato financeiro do Asaas.`;
+      try {
+        const errData = await res.json();
+        if (errData?.errors?.length) {
+          errMsg = errData.errors.map(e => e.description).join(', ');
+        } else if (errData?.error) {
+          errMsg = errData.error;
+        }
+      } catch (_) {}
+      throw new Error(errMsg);
+    }
+
+    const payload = await res.json();
+    const list = Array.isArray(payload?.data) ? payload.data : [];
+    for (const tx of list) {
+      all.push({
+        id: tx.id,
+        value: Number(tx.value) || 0,
+        balance: tx.balance !== undefined ? Number(tx.balance) : null,
+        date: tx.date || '',
+        type: tx.type || '',
+        description: (tx.description || '').trim(),
+        paymentId: tx.paymentId || null,
+        transferId: tx.transferId || null,
+        billId: tx.billId || null,
+        invoiceId: tx.invoiceId || null
+      });
+    }
+
+    hasMore = Boolean(payload?.hasMore) && list.length === limit;
+    offset += limit;
+    page += 1;
+  }
+
+  return {
+    transactions: all,
+    truncated: hasMore,
+    fetchedAt: new Date().toISOString()
+  };
+}
+
+

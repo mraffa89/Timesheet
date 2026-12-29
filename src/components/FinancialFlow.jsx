@@ -25,7 +25,9 @@ import {
   Eye,
   RotateCcw,
   MessageCircle,
-  Ban
+  Ban,
+  Download,
+  ArrowDownUp
 } from 'lucide-react';
 import {
   fetchAsaasFinancialSnapshot,
@@ -36,6 +38,7 @@ import {
 import { formatCpfCnpj } from '../utils/cnpjLookup';
 import PrivacyToggle from './PrivacyToggle';
 import ExtraRevenueModal, { DEFAULT_REVENUE_CATEGORIES, DEFAULT_EXPENSE_CATEGORIES } from './ExtraRevenueModal';
+import AsaasReconciliationModal from './AsaasReconciliationModal';
 
 const SNAPSHOT_CACHE_KEY = 'raffa_asaas_financial_snapshot_v1';
 
@@ -254,10 +257,12 @@ export default function FinancialFlow({
   expenseCategories = DEFAULT_EXPENSE_CATEGORIES,
   asaasConfigured = false,
   onAddExtraRevenue,
+  onAddExtraRevenuesBulk,
   onUpdateExtraRevenue,
   onDeleteExtraRevenue,
   expenses = [],
   onAddExpense,
+  onAddExpensesBulk,
   onUpdateExpense,
   onDeleteExpense,
   excludedProjectionSubs = [],
@@ -276,6 +281,8 @@ export default function FinancialFlow({
     ? expenseCategories
     : EXPENSE_CATEGORIES;
   const [isExtraRevenueModalOpen, setIsExtraRevenueModalOpen] = useState(false);
+  const [reconcileModalMode, setReconcileModalMode] = useState(null); // null | 'expenses' | 'revenues'
+  const [showExitedPrevMonth, setShowExitedPrevMonth] = useState(true);
   const nowObj = useMemo(() => new Date(), []);
   const currentYear = nowObj.getFullYear();
   const currentMonthKey = `${currentYear}-${String(nowObj.getMonth() + 1).padStart(2, '0')}`;
@@ -623,6 +630,53 @@ export default function FinancialFlow({
       }
     });
 
+    // 2b. Calcula numeração da parcela da assinatura (ex: 1/10 ou #3) para cobranças e projeções
+    const subById = new Map(subscriptions.map(s => [s.id, s]));
+    const subSequenceItems = new Map();
+    payments.forEach(p => {
+      if (!p.subscription || !p.dueDate) return;
+      if (!subSequenceItems.has(p.subscription)) subSequenceItems.set(p.subscription, []);
+      subSequenceItems.get(p.subscription).push({ id: p.id, dueDate: p.dueDate, source: 'payment' });
+    });
+    allComputedMonthKeys.forEach(ym => {
+      map[ym].items.forEach(item => {
+        if (item.source === 'projection' && item.subscription && item.dueDate) {
+          if (!subSequenceItems.has(item.subscription)) subSequenceItems.set(item.subscription, []);
+          subSequenceItems.get(item.subscription).push({ id: item.id, dueDate: item.dueDate, source: 'projection' });
+        }
+      });
+    });
+
+    const itemInstallmentLabelMap = new Map();
+    subSequenceItems.forEach((list, subId) => {
+      const sub = subById.get(subId);
+      const sorted = [...list].sort((a, b) => {
+        const cmp = (a.dueDate || '').localeCompare(b.dueDate || '');
+        if (cmp !== 0) return cmp;
+        return String(a.id || '').localeCompare(String(b.id || ''));
+      });
+      const maxP = Number(sub?.maxPayments) > 0 ? Number(sub.maxPayments) : null;
+      let seqOffset = 0;
+      if (maxP && typeof sub?.remainingPayments === 'number' && sub.remainingPayments >= 0 && sub.nextDueDate) {
+        const paidBeforeNext = Math.max(0, maxP - sub.remainingPayments);
+        const knownBeforeNext = sorted.filter(x => x.source === 'payment' && x.dueDate < sub.nextDueDate).length;
+        seqOffset = Math.max(0, paidBeforeNext - knownBeforeNext);
+      }
+      sorted.forEach((entry, idx) => {
+        const seqNum = idx + 1 + seqOffset;
+        const label = maxP ? `${seqNum}/${maxP}` : `#${seqNum}`;
+        itemInstallmentLabelMap.set(entry.id, label);
+      });
+    });
+
+    allComputedMonthKeys.forEach(ym => {
+      map[ym].items.forEach(item => {
+        if (item.subscription && itemInstallmentLabelMap.has(item.id)) {
+          item.subInstallmentLabel = itemInstallmentLabelMap.get(item.id);
+        }
+      });
+    });
+
     // 3. Receitas Extras locais (unificadas ao cliente Asaas quando houver correspondência por ID/CNPJ/Nome)
     const customersMap = snapshot?.customersMap || {};
     const localClientToAsaasMap = new Map();
@@ -861,6 +915,7 @@ export default function FinancialFlow({
           pending: 0,
           overdue: 0,
           projected: 0,
+          subscriptionBadges: [],
           items: []
         });
       }
@@ -870,10 +925,92 @@ export default function FinancialFlow({
       else if (RECEIVED_STATUSES.includes(item.status)) g.received += item.value;
       else if (item.status === 'OVERDUE') g.overdue += item.value;
       else g.pending += item.value;
+      if (item.subInstallmentLabel && !g.subscriptionBadges.includes(item.subInstallmentLabel)) {
+        g.subscriptionBadges.push(item.subInstallmentLabel);
+      }
       g.items.push(item);
     });
     return Array.from(map.values()).sort((a, b) => b.total - a.total);
   }, [filteredPeriodItems]);
+
+  // Receitas / clientes presentes no mês anterior que NÃO aparecem no mês atual (churn / saída visual com baixa opacidade)
+  const exitedFromPrevMonth = useMemo(() => {
+    if (activePeriodMonths.length !== 1 || statusFilter !== 'all') return [];
+    const curYm = activePeriodMonths[0];
+    const prevYm = addMonthsYm(curYm, -1);
+    const prevBucket = monthlyDataMap[prevYm];
+    const curBucket = monthlyDataMap[curYm];
+    if (!prevBucket || !Array.isArray(prevBucket.items) || prevBucket.items.length === 0) return [];
+
+    const activeCurKeys = new Set();
+    (curBucket?.items || []).forEach(item => {
+      if ((parseFloat(item.value) || 0) > 0) {
+        activeCurKeys.add(item.customer || item.customerName);
+      }
+    });
+
+    const prevMap = new Map();
+    prevBucket.items.forEach(item => {
+      const val = parseFloat(item.value) || 0;
+      if (val <= 0) return;
+      const key = item.customer || item.customerName;
+      if (activeCurKeys.has(key)) return;
+      if (!prevMap.has(key)) {
+        prevMap.set(key, {
+          customerId: item.customer,
+          customerName: item.customerName,
+          customerCnpj: item.customerCnpj,
+          prevTotal: 0,
+          prevMonthLabel: formatMonthLabelPT(prevYm),
+          items: []
+        });
+      }
+      const g = prevMap.get(key);
+      g.prevTotal += val;
+      g.items.push(item);
+    });
+
+    const q = searchQuery.toLowerCase().trim();
+    const curMonthStart = `${curYm}-01`;
+
+    return Array.from(prevMap.values())
+      .filter(g => !q || (g.customerName || '').toLowerCase().includes(q))
+      .map(g => {
+        const custSubs = subscriptionsWithAlerts.filter(s => s.customer === g.customerId);
+        let reason = 'Sem cobrança neste mês';
+        if (custSubs.some(s => s.isCancelled)) {
+          reason = 'Assinatura cancelada';
+        } else if (custSubs.some(s => s.isExcluded)) {
+          reason = 'Removida da projeção';
+        } else if (custSubs.some(s => s.endDateRef && s.endDateRef < curMonthStart)) {
+          reason = 'Assinatura encerrada';
+        } else if (g.items.every(i => i.source === 'extra_revenue')) {
+          reason = 'Receita pontual no mês anterior';
+        }
+        return { ...g, reason };
+      })
+      .sort((a, b) => b.prevTotal - a.prevTotal);
+  }, [activePeriodMonths, statusFilter, monthlyDataMap, searchQuery, subscriptionsWithAlerts]);
+
+  // Intervalo de datas e IDs rastreados para o Modal de Conciliação do Extrato Asaas
+  const reconcilePeriodBounds = useMemo(() => {
+    if (customDateRange?.start && customDateRange?.end) {
+      return { startDate: customDateRange.start, endDate: customDateRange.end };
+    }
+    const firstYm = activePeriodMonths[0] || currentMonthKey;
+    const lastYm = activePeriodMonths[activePeriodMonths.length - 1] || firstYm;
+    const [ly, lm] = lastYm.split('-').map(Number);
+    const lastDay = new Date(ly, lm, 0).getDate();
+    return {
+      startDate: `${firstYm}-01`,
+      endDate: `${lastYm}-${String(lastDay).padStart(2, '0')}`
+    };
+  }, [customDateRange, activePeriodMonths, currentMonthKey]);
+
+  const trackedPaymentIds = useMemo(
+    () => new Set((snapshot?.payments || []).map(p => p.id).filter(Boolean)),
+    [snapshot]
+  );
 
   // Modal de detalhes do cliente (respeita o período filtrado por padrão, com opção de ver histórico completo)
   useEffect(() => {
@@ -1953,17 +2090,41 @@ export default function FinancialFlow({
                   <option value="overdue">Em Atraso</option>
                   <option value="projection">Projeções Futuras</option>
                 </select>
+
+                {asaasConfigured && (
+                  <button
+                    type="button"
+                    onClick={() => setReconcileModalMode('revenues')}
+                    className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    title="Importar PIX/transferências recebidas no Asaas fora de cobranças/assinaturas e vincular ao cliente"
+                  >
+                    <ArrowDownUp size={13} />
+                    <span>Conciliar Entradas</span>
+                  </button>
+                )}
               </>
             )}
 
             {activeSubTab === 'expenses' && (
-              <button
-                type="button"
-                onClick={() => handleOpenExpenseModal(null)}
-                className="px-3 py-1.5 bg-gray-900 hover:bg-black text-white rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
-              >
-                <Plus size={13} /> Novo Custo
-              </button>
+              <div className="flex items-center gap-2">
+                {asaasConfigured && (
+                  <button
+                    type="button"
+                    onClick={() => setReconcileModalMode('expenses')}
+                    className="px-3 py-1.5 bg-yellow-400 hover:bg-yellow-500 text-gray-950 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    title="Buscar saídas e pagamentos do extrato Asaas para conciliar e lançar como custos"
+                  >
+                    <Download size={13} /> Importar do Asaas
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleOpenExpenseModal(null)}
+                  className="px-3 py-1.5 bg-gray-900 hover:bg-black text-white rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus size={13} /> Novo Custo
+                </button>
+              </div>
             )}
 
             <div className="relative w-full sm:w-52">
@@ -2007,6 +2168,15 @@ export default function FinancialFlow({
                   <div className="flex flex-col gap-0.5 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-sm font-bold text-gray-950 privacy-client">{group.customerName}</span>
+                      {group.subscriptionBadges?.map(lbl => (
+                        <span
+                          key={lbl}
+                          className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono"
+                          title="Número da parcela / cobrança na assinatura Asaas"
+                        >
+                          {lbl}
+                        </span>
+                      ))}
                       <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 text-gray-600">
                         {group.items.length} {group.items.length === 1 ? 'lançamento' : 'lançamentos'}
                       </span>
@@ -2031,6 +2201,60 @@ export default function FinancialFlow({
                   </div>
                 </div>
               ))}
+
+              {/* Receitas do mês anterior que não estão presentes neste mês (opacidade reduzida, fora dos totais) */}
+              {exitedFromPrevMonth.length > 0 && (
+                <div className="mt-3 pt-3 border-t border-dashed border-gray-200 flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-gray-500 flex items-center gap-1.5">
+                      <EyeOff size={13} className="text-gray-400" />
+                      <span>
+                        Saíram em relação ao mês anterior ({exitedFromPrevMonth.length}) •{' '}
+                        <span className="privacy-money">
+                          {formatCurrency(exitedFromPrevMonth.reduce((acc, x) => acc + x.prevTotal, 0))}
+                        </span>
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowExitedPrevMonth(v => !v)}
+                      className="text-[11px] font-semibold text-gray-500 hover:text-gray-900 cursor-pointer"
+                    >
+                      {showExitedPrevMonth ? 'Ocultar' : 'Mostrar'}
+                    </button>
+                  </div>
+
+                  {showExitedPrevMonth && exitedFromPrevMonth.map(exited => (
+                    <div
+                      key={`exited-${exited.customerId || exited.customerName}`}
+                      onClick={() => setSelectedCustomerId(exited.customerId)}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 border border-dashed border-gray-300 bg-gray-50/70 rounded-xl opacity-55 hover:opacity-85 transition-all cursor-pointer"
+                      title="Este cliente teve receita no mês anterior e não possui cobrança neste mês (não somado ao total atual)"
+                    >
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-bold text-gray-700 privacy-client">{exited.customerName}</span>
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">
+                            Saiu neste mês
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-gray-500">
+                          {exited.reason} • {exited.prevMonthLabel}:{' '}
+                          <strong className="privacy-money">{formatCurrency(exited.prevTotal)}</strong>
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
+                        <span className="text-sm font-bold text-gray-400 line-through privacy-money">
+                          {formatCurrency(exited.prevTotal)}
+                        </span>
+                        <span className="text-xs font-semibold text-gray-400 flex items-center gap-0.5">
+                          Histórico <ChevronRight size={14} />
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           ) : (
             <div className="overflow-x-auto border border-gray-150 rounded-xl">
@@ -2055,7 +2279,19 @@ export default function FinancialFlow({
                         className="hover:bg-gray-50/70 transition-colors cursor-pointer"
                       >
                         <td className="py-3 px-4 font-mono text-gray-600 whitespace-nowrap">{formatDateBr(item.dueDate)}</td>
-                        <td className="py-3 px-4 font-bold text-gray-900 privacy-client">{item.customerName}</td>
+                        <td className="py-3 px-4 font-bold text-gray-900 privacy-client">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span>{item.customerName}</span>
+                            {item.subInstallmentLabel && (
+                              <span
+                                className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono"
+                                title="Número da parcela / cobrança na assinatura Asaas"
+                              >
+                                {item.subInstallmentLabel}
+                              </span>
+                            )}
+                          </div>
+                        </td>
                         <td className="py-3 px-4 text-gray-600 max-w-xs truncate" title={item.description}>{item.description}</td>
                         <td className="py-3 px-4 whitespace-nowrap">
                           <span className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.className}`}>
@@ -3079,6 +3315,11 @@ export default function FinancialFlow({
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-mono font-bold text-gray-700">{formatDateBr(item.dueDate)}</span>
+                          {item.subInstallmentLabel && (
+                            <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold font-mono bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              {item.subInstallmentLabel}
+                            </span>
+                          )}
                           <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.className}`}>
                             {badge.label}
                           </span>
@@ -3129,6 +3370,36 @@ export default function FinancialFlow({
         onAddExtraRevenue={onAddExtraRevenue}
         onUpdateExtraRevenue={onUpdateExtraRevenue}
         onDeleteExtraRevenue={onDeleteExtraRevenue}
+      />
+
+      {/* Modal de Conciliação do Extrato Asaas (Despesas e Entradas Avulsas) */}
+      <AsaasReconciliationModal
+        isOpen={Boolean(reconcileModalMode)}
+        onClose={() => setReconcileModalMode(null)}
+        mode={reconcileModalMode || 'expenses'}
+        periodStartDate={reconcilePeriodBounds.startDate}
+        periodEndDate={reconcilePeriodBounds.endDate}
+        periodLabel={activePeriodLabel}
+        existingExpenses={expenses}
+        existingExtraRevenues={extraRevenues}
+        trackedPaymentIds={trackedPaymentIds}
+        clients={clients}
+        expenseCategories={activeExpenseCategories}
+        revenueCategories={revenueCategories}
+        onConfirmExpenses={(items) => {
+          if (onAddExpensesBulk) {
+            onAddExpensesBulk(items);
+          } else if (onAddExpense) {
+            items.forEach(item => onAddExpense(item));
+          }
+        }}
+        onConfirmRevenues={(items) => {
+          if (onAddExtraRevenuesBulk) {
+            onAddExtraRevenuesBulk(items);
+          } else if (onAddExtraRevenue) {
+            items.forEach(item => onAddExtraRevenue(item));
+          }
+        }}
       />
     </div>
   );

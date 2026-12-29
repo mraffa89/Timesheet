@@ -3,6 +3,17 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '2.3.0',
+    date: '29/12/2026',
+    title: 'Conciliação do Extrato Asaas (Despesas e Entradas Avulsas), Parcela da Assinatura e Radar de Saídas',
+    changes: [
+      'Conciliação de Despesas do Asaas: novo botão "Importar do Asaas" na aba Custos & Despesas que consulta o extrato financeiro (GET /v3/financialTransactions) via proxy seguro, sugere categorias automaticamente (com memória de aprendizados), detecta possíveis duplicidades de mesmo valor no mês e permite editar, ignorar ou confirmar o lançamento em lote.',
+      'Conciliação de Entradas Avulsas do Asaas: novo botão "Conciliar Entradas" na aba Receitas para identificar PIX e transferências recebidas fora de cobranças/assinaturas, vincular ao cliente e categoria corretos e lançar como receita extra conciliada sem duplicação.',
+      'Numeração de Parcelas de Assinatura: badge discreto (ex: 1/10 ou #3) ao lado do nome do cliente na prévia de receitas (Por Cliente, Por Cobrança e Detalhes do Cliente).',
+      'Indicador Visual de Receitas que Saíram: clientes com receita no mês anterior e zerados no mês atual aparecem em cards com opacidade reduzida ao final da lista de Receitas (sem alterar o total do mês), indicando o motivo e o valor do mês anterior.'
+    ]
+  },
+  {
     version: '2.2.1',
     date: '28/12/2026',
     title: 'Correção no Agendamento Automático de NFS-e ao Gerar Cobrança no Asaas',

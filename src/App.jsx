@@ -678,6 +678,17 @@ function App() {
     saveExtraRevenues([newRev, ...extraRevenues]);
   };
 
+  const handleAddExtraRevenuesBulk = (revList = []) => {
+    if (!Array.isArray(revList) || revList.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const created = revList.map((revData, idx) => ({
+      ...revData,
+      id: `rev-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: nowIso
+    }));
+    saveExtraRevenues([...created, ...extraRevenues]);
+  };
+
   const handleUpdateExtraRevenue = (updatedRev) => {
     saveExtraRevenues(extraRevenues.map(r => r.id === updatedRev.id ? updatedRev : r));
   };
@@ -699,6 +710,17 @@ function App() {
       createdAt: new Date().toISOString()
     };
     saveFinancialExpenses([newExp, ...financialExpenses]);
+  };
+
+  const handleAddFinancialExpensesBulk = (expList = []) => {
+    if (!Array.isArray(expList) || expList.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const created = expList.map((expData, idx) => ({
+      ...expData,
+      id: `exp-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: nowIso
+    }));
+    saveFinancialExpenses([...created, ...financialExpenses]);
   };
 
   const handleUpdateFinancialExpense = (updatedExp) => {
@@ -2226,10 +2248,12 @@ function App() {
               expenseCategories={expenseCategories}
               asaasConfigured={Boolean(asaasServerInfo?.configured)}
               onAddExtraRevenue={handleAddExtraRevenue}
+              onAddExtraRevenuesBulk={handleAddExtraRevenuesBulk}
               onUpdateExtraRevenue={handleUpdateExtraRevenue}
               onDeleteExtraRevenue={handleDeleteExtraRevenue}
               expenses={financialExpenses}
               onAddExpense={handleAddFinancialExpense}
+              onAddExpensesBulk={handleAddFinancialExpensesBulk}
               onUpdateExpense={handleUpdateFinancialExpense}
               onDeleteExpense={handleDeleteFinancialExpense}
               excludedProjectionSubs={excludedProjectionSubs}

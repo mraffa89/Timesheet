@@ -508,7 +508,9 @@ const ALLOWED_ASAAS_PREFIXES = [
   '/invoices',
   '/fiscalInfo',
   '/transfers',
-  '/finance'
+  '/finance',
+  '/financialTransactions',
+  '/bill'
 ];
 
 function isAllowedAsaasSubpath(subpath) {
