@@ -10,7 +10,11 @@ import {
   ArrowUpCircle,
   Sparkles,
   CheckSquare,
-  Square
+  Square,
+  Link2,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown
 } from 'lucide-react';
 import { fetchAsaasFinancialTransactions } from '../utils/asaasIntegration';
 import { saveSystemSettingsDb } from '../lib/supabase';
@@ -29,6 +33,7 @@ const TX_TYPE_LABELS = {
   PAYMENT_FEE: 'Taxa de Cobrança',
   PAYMENT_RECEIVED: 'Cobrança Recebida',
   PAYMENT_MESSAGING_NOTIFICATION_FEE: 'Taxa Notificação',
+  INSTANT_TEXT_MESSAGE_FEE: 'Taxa WhatsApp / Notificação',
   INVOICE_FEE: 'Taxa Nota Fiscal',
   ASAAS_CARD_RECHARGE: 'Cartão Asaas',
   ASAAS_CARD_TRANSACTION: 'Compra Cartão Asaas',
@@ -231,7 +236,9 @@ export default function AsaasReconciliationModal({
   expenseCategories = [],
   revenueCategories = [],
   onConfirmExpenses,
-  onConfirmRevenues
+  onConfirmRevenues,
+  onLinkExpense,
+  onLinkRevenue
 }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -241,6 +248,10 @@ export default function AsaasReconciliationModal({
   const [hideSmallFees, setHideSmallFees] = useState(false);
   const [showIgnored, setShowIgnored] = useState(false);
   const [ignoredIds, setIgnoredIds] = useState(() => loadJsonStorage(IGNORED_TX_STORAGE_KEY, []));
+  const [sortBy, setSortBy] = useState('date'); // 'date' | 'description' | 'category' | 'value' | 'client'
+  const [sortDir, setSortDir] = useState('desc'); // 'asc' | 'desc'
+  const [bulkCategory, setBulkCategory] = useState('');
+  const [bulkClientId, setBulkClientId] = useState('');
 
   const isExpenses = mode === 'expenses';
 
@@ -292,10 +303,15 @@ export default function AsaasReconciliationModal({
 
         const absVal = Math.abs(tx.value);
         const txYm = (tx.date || '').slice(0, 7);
-        const dup = (existingExpenses || []).find(e =>
-          isItemActiveInMonth(e, txYm) &&
-          Math.abs((parseFloat(e.amount) || 0) - absVal) <= 0.05
-        ) || null;
+        const isAsaasFee = String(tx.type || '').toUpperCase().includes('FEE');
+        // Só sinaliza possível duplicidade contra despesas MANUAIS ainda sem vínculo Asaas (nunca contra outra taxa/transação Asaas já importada!)
+        const dup = isAsaasFee
+          ? null
+          : ((existingExpenses || []).find(e =>
+              !e.asaasTransactionId &&
+              isItemActiveInMonth(e, txYm) &&
+              Math.abs((parseFloat(e.amount) || 0) - absVal) <= 0.05
+            ) || null);
 
         const sug = suggestExpenseCategory(tx, expenseCategories, memory, existingExpenses);
         const defaultDesc = tx.description || TX_TYPE_LABELS[tx.type] || 'Despesa Asaas';
@@ -311,7 +327,7 @@ export default function AsaasReconciliationModal({
           description: defaultDesc,
           category: sug.category,
           suggestionReason: sug.reason,
-          possibleDuplicate: dup ? { id: dup.id, description: dup.description, amount: dup.amount, category: dup.category } : null,
+          possibleDuplicate: dup ? { id: dup.id, description: dup.description, amount: dup.amount, category: dup.category, raw: dup } : null,
           selected: !dup && !ignoredIds.includes(tx.id)
         });
       } else {
@@ -322,6 +338,7 @@ export default function AsaasReconciliationModal({
 
         const txYm = (tx.date || '').slice(0, 7);
         const dup = (existingExtraRevenues || []).find(r =>
+          !r.asaasTransactionId &&
           isItemActiveInMonth(r, txYm) &&
           Math.abs((parseFloat(r.amount) || 0) - tx.value) <= 0.05
         ) || null;
@@ -341,7 +358,7 @@ export default function AsaasReconciliationModal({
           clientId: sug.clientId,
           category: sug.category,
           suggestionReason: sug.reason,
-          possibleDuplicate: dup ? { id: dup.id, description: dup.description, amount: dup.amount, category: dup.category } : null,
+          possibleDuplicate: dup ? { id: dup.id, description: dup.description, amount: dup.amount, category: dup.category, raw: dup } : null,
           selected: !dup && !ignoredIds.includes(tx.id)
         });
       }
@@ -372,10 +389,29 @@ export default function AsaasReconciliationModal({
     ).length;
 
     const ignoredCount = rows.filter(r => ignoredIds.includes(r.id)).length;
-    const visible = rows.filter(r => {
+    const filtered = rows.filter(r => {
       if (!showIgnored && ignoredIds.includes(r.id)) return false;
-      if (isExpenses && hideSmallFees && r.absValue < 10 && String(r.type || '').includes('FEE')) return false;
+      if (isExpenses && hideSmallFees && r.absValue < 10 && String(r.type || '').toUpperCase().includes('FEE')) return false;
       return true;
+    });
+
+    const clientNameMap = new Map((clients || []).map(c => [c.id, c.name || '']));
+    const visible = [...filtered].sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === 'date') {
+        cmp = (a.date || '').localeCompare(b.date || '');
+      } else if (sortBy === 'value') {
+        cmp = (a.absValue || 0) - (b.absValue || 0);
+      } else if (sortBy === 'description') {
+        cmp = (a.description || '').localeCompare(b.description || '', 'pt-BR');
+      } else if (sortBy === 'category') {
+        cmp = (a.category || '').localeCompare(b.category || '', 'pt-BR');
+      } else if (sortBy === 'client') {
+        const na = clientNameMap.get(a.clientId) || '';
+        const nb = clientNameMap.get(b.clientId) || '';
+        cmp = na.localeCompare(nb, 'pt-BR');
+      }
+      return sortDir === 'asc' ? cmp : -cmp;
     });
 
     const selectedRows = visible.filter(r => r.selected && !ignoredIds.includes(r.id));
@@ -388,7 +424,57 @@ export default function AsaasReconciliationModal({
       selectedRows,
       selectedTotal
     };
-  }, [rawTransactions, rows, ignoredIds, showIgnored, hideSmallFees, isExpenses, existingExpenseTxIds, existingRevenueTxIds]);
+  }, [rawTransactions, rows, ignoredIds, showIgnored, hideSmallFees, isExpenses, existingExpenseTxIds, existingRevenueTxIds, sortBy, sortDir, clients]);
+
+  const handleSortColumn = (col) => {
+    if (sortBy === col) {
+      setSortDir(d => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(col);
+      setSortDir(col === 'value' || col === 'date' ? 'desc' : 'asc');
+    }
+  };
+
+  const renderSortIcon = (col) => {
+    if (sortBy !== col) return <ArrowUpDown size={11} className="text-gray-400 inline ml-1" />;
+    return sortDir === 'asc'
+      ? <ArrowUp size={11} className="text-gray-900 inline ml-1" />
+      : <ArrowDown size={11} className="text-gray-900 inline ml-1" />;
+  };
+
+  const handleApplyBulkUpdate = () => {
+    const selectedSet = new Set(stats.selectedRows.map(r => r.id));
+    if (selectedSet.size === 0) return;
+    setRows(prev => prev.map(r => {
+      if (!selectedSet.has(r.id)) return r;
+      const patch = {};
+      if (bulkCategory) patch.category = bulkCategory;
+      if (!isExpenses && bulkClientId) patch.clientId = bulkClientId === '__NONE__' ? '' : bulkClientId;
+      return Object.keys(patch).length > 0 ? { ...r, ...patch } : r;
+    }));
+  };
+
+  const handleLinkDuplicate = (row) => {
+    if (!row?.possibleDuplicate?.raw) return;
+    const memory = loadJsonStorage(MEMORY_STORAGE_KEY, { expenses: {}, revenues: {} });
+    const memKey = normalizeMemoryKey(row.originalDescription || row.description || row.type);
+    const centsKey = toCentsKey(row.absValue);
+
+    if (isExpenses && onLinkExpense) {
+      const cat = row.possibleDuplicate.category || row.category;
+      if (memKey && cat) memory.expenses = { ...(memory.expenses || {}), [memKey]: cat };
+      if (centsKey && cat) memory.expensesByAmount = { ...(memory.expensesByAmount || {}), [centsKey]: cat };
+      saveJsonStorage(MEMORY_STORAGE_KEY, memory);
+      onLinkExpense(row.possibleDuplicate.raw, row);
+    } else if (!isExpenses && onLinkRevenue) {
+      const cat = row.possibleDuplicate.category || row.category;
+      const cId = row.possibleDuplicate.raw.clientId || row.clientId || '';
+      if (memKey) memory.revenues = { ...(memory.revenues || {}), [memKey]: { clientId: cId, category: cat } };
+      if (centsKey) memory.revenuesByAmount = { ...(memory.revenuesByAmount || {}), [centsKey]: { clientId: cId, category: cat } };
+      saveJsonStorage(MEMORY_STORAGE_KEY, memory);
+      onLinkRevenue(row.possibleDuplicate.raw, row);
+    }
+  };
 
   const handleToggleRow = (id) => {
     setRows(prev => prev.map(r => r.id === id ? { ...r, selected: !r.selected } : r));
@@ -606,6 +692,51 @@ export default function AsaasReconciliationModal({
           </div>
         )}
 
+        {/* Barra de edição em lote quando houver itens selecionados */}
+        {stats.selectedRows.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50/80 border border-indigo-200 rounded-xl px-3.5 py-2 text-xs">
+            <span className="font-bold text-indigo-950">
+              Edição em lote ({stats.selectedRows.length} selecionado{stats.selectedRows.length === 1 ? '' : 's'}):
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {!isExpenses && (
+                <select
+                  value={bulkClientId}
+                  onChange={(e) => setBulkClientId(e.target.value)}
+                  className="border border-indigo-200 rounded-lg px-2 py-1 text-xs bg-white font-medium text-gray-800 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="">Manter cliente...</option>
+                  <option value="__NONE__">Sem cliente / Avulso</option>
+                  {(clients || [])
+                    .slice()
+                    .sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+                    .map(c => (
+                      <option key={c.id} value={c.id}>{c.name}</option>
+                    ))}
+                </select>
+              )}
+              <select
+                value={bulkCategory}
+                onChange={(e) => setBulkCategory(e.target.value)}
+                className="border border-indigo-200 rounded-lg px-2 py-1 text-xs bg-white font-medium text-gray-800 focus:outline-none focus:border-indigo-500"
+              >
+                <option value="">Escolher categoria em lote...</option>
+                {(isExpenses ? expenseCategories : revenueCategories).map(cat => (
+                  <option key={cat} value={cat}>{cat}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={!bulkCategory && (isExpenses || !bulkClientId)}
+                onClick={handleApplyBulkUpdate}
+                className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold cursor-pointer disabled:opacity-40"
+              >
+                Aplicar aos selecionados
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Tabela de conciliação */}
         <div className="flex-1 overflow-y-auto border border-gray-200 rounded-xl min-h-[220px]">
           {loading ? (
@@ -629,14 +760,46 @@ export default function AsaasReconciliationModal({
             </div>
           ) : (
             <table className="w-full text-left text-xs border-collapse">
-              <thead className="sticky top-0 z-10 bg-gray-50 border-b border-gray-200 text-gray-500 font-bold uppercase tracking-wider text-[10px]">
+              <thead className="sticky top-0 z-10 bg-gray-50 border-b border-gray-200 text-gray-500 font-bold uppercase tracking-wider text-[10px] select-none">
                 <tr>
                   <th className="py-2.5 px-3 w-8 text-center">Sel.</th>
-                  <th className="py-2.5 px-3 whitespace-nowrap">Data</th>
-                  <th className="py-2.5 px-3">Descrição / Origem</th>
-                  {!isExpenses && <th className="py-2.5 px-3 min-w-[180px]">Cliente Vinculado</th>}
-                  <th className="py-2.5 px-3 min-w-[165px]">Categoria</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Valor</th>
+                  <th
+                    onClick={() => handleSortColumn('date')}
+                    className="py-2.5 px-3 whitespace-nowrap cursor-pointer hover:text-gray-900"
+                    title="Ordenar por data"
+                  >
+                    Data{renderSortIcon('date')}
+                  </th>
+                  <th
+                    onClick={() => handleSortColumn('description')}
+                    className="py-2.5 px-3 cursor-pointer hover:text-gray-900"
+                    title="Ordenar por descrição"
+                  >
+                    Descrição / Origem{renderSortIcon('description')}
+                  </th>
+                  {!isExpenses && (
+                    <th
+                      onClick={() => handleSortColumn('client')}
+                      className="py-2.5 px-3 min-w-[180px] cursor-pointer hover:text-gray-900"
+                      title="Ordenar por cliente"
+                    >
+                      Cliente Vinculado{renderSortIcon('client')}
+                    </th>
+                  )}
+                  <th
+                    onClick={() => handleSortColumn('category')}
+                    className="py-2.5 px-3 min-w-[165px] cursor-pointer hover:text-gray-900"
+                    title="Ordenar por categoria"
+                  >
+                    Categoria{renderSortIcon('category')}
+                  </th>
+                  <th
+                    onClick={() => handleSortColumn('value')}
+                    className="py-2.5 px-3 text-right whitespace-nowrap cursor-pointer hover:text-gray-900"
+                    title="Ordenar por valor (maior/menor)"
+                  >
+                    Valor{renderSortIcon('value')}
+                  </th>
                   <th className="py-2.5 px-2 text-center w-14">Ação</th>
                 </tr>
               </thead>
@@ -686,13 +849,26 @@ export default function AsaasReconciliationModal({
                             </span>
                           )}
                           {row.possibleDuplicate && (
-                            <span
-                              className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 inline-flex items-center gap-1"
-                              title={`Já existe lançamento de mesmo valor no mês: ${row.possibleDuplicate.description}`}
-                            >
-                              <AlertTriangle size={10} />
-                              Possível duplicidade: {row.possibleDuplicate.description}
-                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5 w-full mt-0.5">
+                              <span
+                                className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 inline-flex items-center gap-1"
+                                title={`Já existe lançamento manual de mesmo valor no mês: ${row.possibleDuplicate.description}`}
+                              >
+                                <AlertTriangle size={10} />
+                                Possível duplicidade: {row.possibleDuplicate.description}
+                              </span>
+                              {((isExpenses && onLinkExpense) || (!isExpenses && onLinkRevenue)) && !isIgnored && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleLinkDuplicate(row)}
+                                  className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white inline-flex items-center gap-1 cursor-pointer"
+                                  title="Vincular este pagamento do Asaas ao lançamento já existente (sem criar duplicidade)"
+                                >
+                                  <Link2 size={10} />
+                                  <span>{isExpenses ? 'Vincular a este custo' : 'Vincular a esta receita'}</span>
+                                </button>
+                              )}
+                            </div>
                           )}
                         </div>
                       </td>

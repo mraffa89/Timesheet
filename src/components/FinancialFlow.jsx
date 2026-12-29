@@ -3753,6 +3753,27 @@ export default function FinancialFlow({
             items.forEach(item => onAddExtraRevenue(item));
           }
         }}
+        onLinkExpense={(existingExp, txRow) => {
+          if (!onUpdateExpense || !existingExp) return;
+          onUpdateExpense({
+            ...existingExp,
+            asaasTransactionId: txRow.id,
+            asaasLinkedDescription: txRow.originalDescription || txRow.description || '',
+            asaasLinkedDate: txRow.date || '',
+            notes: `${existingExp.notes ? `${existingExp.notes} | ` : ''}Vinculado ao extrato Asaas (${txRow.date}) em ${new Date().toLocaleDateString('pt-BR')}`
+          });
+          setPendingAsaasExpensesInfo(prev => prev ? { ...prev, count: Math.max(0, prev.count - 1) } : null);
+        }}
+        onLinkRevenue={(existingRev, txRow) => {
+          if (!onUpdateExtraRevenue || !existingRev) return;
+          onUpdateExtraRevenue({
+            ...existingRev,
+            asaasTransactionId: txRow.id,
+            asaasLinkedDescription: txRow.originalDescription || txRow.description || '',
+            asaasLinkedDate: txRow.date || '',
+            notes: `${existingRev.notes ? `${existingRev.notes} | ` : ''}Vinculado ao extrato Asaas (${txRow.date}) em ${new Date().toLocaleDateString('pt-BR')}`
+          });
+        }}
       />
 
       {/* Popup Automático de Lembrete de Conciliação de Despesas Asaas (1º acesso na sessão) */}
@@ -3795,14 +3816,19 @@ export default function FinancialFlow({
             </p>
 
             {pendingAsaasExpensesInfo.preview?.length > 0 && (
-              <div className="bg-gray-50 border border-gray-200 rounded-xl divide-y divide-gray-200/70 text-[11px]">
+              <div className="bg-gray-50 border border-gray-200 rounded-xl divide-y divide-gray-200/70 text-[11px] overflow-hidden">
                 {pendingAsaasExpensesInfo.preview.map(tx => (
-                  <div key={tx.id} className="px-3 py-2 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <span className="font-mono text-gray-500 mr-1.5">{formatDateBr(tx.date)}</span>
-                      <span className="font-semibold text-gray-800 truncate">{tx.description || tx.type || 'Saída Asaas'}</span>
+                  <div key={tx.id} className="px-3 py-2 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+                      <span className="font-mono text-gray-500 shrink-0">{formatDateBr(tx.date)}</span>
+                      <span
+                        className="font-semibold text-gray-800 truncate block"
+                        title={tx.description || tx.type || 'Saída Asaas'}
+                      >
+                        {tx.description || tx.type || 'Saída Asaas'}
+                      </span>
                     </div>
-                    <span className="font-black text-red-600 shrink-0 privacy-money">
+                    <span className="font-black text-red-600 shrink-0 whitespace-nowrap privacy-money">
                       - {formatCurrency(Math.abs(tx.value))}
                     </span>
                   </div>

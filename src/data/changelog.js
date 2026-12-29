@@ -3,6 +3,18 @@ export const APP_BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DA
 
 export const CHANGELOG_RELEASES = [
   {
+    version: '2.3.5',
+    date: '29/12/2026',
+    title: 'Melhorias na Conciliação Asaas: Edição em Lote, Vínculo de Duplicidade, Ordenação e Taxas',
+    changes: [
+      'Corrigida a quebra/sobreposição de texto no popup de lembrete de despesas pendentes do Asaas.',
+      'Adicionada barra de edição em lote para alterar categoria (e cliente em entradas) de todos os lançamentos selecionados em 1 clique.',
+      'Botão "Vincular a este custo" / "Vincular a esta receita" quando houver possível duplicidade com lançamento manual, vinculando o ID da transação Asaas sem criar duplicidade.',
+      'Taxas do Asaas (como taxas de notificação WhatsApp/SMS/NFS-e) e transações já importadas não geram mais falso alerta de duplicidade entre si.',
+      'Ordenação clicável (crescente/decrescente) nos títulos de todas as colunas da tabela de conciliação (Data, Descrição, Cliente, Categoria e Valor).'
+    ]
+  },
+  {
     version: '2.3.4',
     date: '29/12/2026',
     title: 'Alerta Automático de Despesas Asaas no 1º Acesso e Memória Persistente na Nuvem',
